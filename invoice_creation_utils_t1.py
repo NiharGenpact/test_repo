@@ -26,10 +26,10 @@ from extract_used_llp_file import extract_tlc_lcr_used_llp, bake_formulas_and_re
 from s3connect import read_excel_from_s3, list_files_in_s3,save_excel_to_s3,s3_file_exists
 from io import BytesIO
 import posixpath
+from rapidfuzz import fuzz
 from typing import List, Tuple
 import logging 
-import pdfplumber
-
+from rapidfuzz import fuzz
 
 # from workscope_classify import scrap_exclusion_calculation
 
@@ -53,14 +53,8 @@ EXPECTED_FILES = {
     "service bullet": ("Billing", "SBsZE14"),
     "used_llp": ("Billing", "AD Status"),
     "escalation": ("Catalog", "Escalation"),
-    "sb":("Billing","SB"),
-    "FFPENG":("Billing","FFPENG"),
-    "beat":("Billing","Beat"),
-    "incora":("Billing","incora"),
-    "svr": ("Billing", "SVR"),
-    "ffprbu": ("Billing", "FFPRBU"),
-    "rbucat": ("Billing", "RBUCAT"),
-    "wks": ("Billing", "WKS")
+    "SB":("Billing","SBsZE57")
+ 
 } 
 
 def normalize_string(s: str) -> str:
@@ -87,285 +81,7 @@ def get_customer_code_from_filtered_df(df, customer_col='end customer name'):
     else:
         print("[WARNING] Customer value is not a string.")
         return None
-
-
-def make_columns_unique(columns):
-    """Helper to handle duplicate column names"""
-    cols = pd.Series(columns)
-    for dup in cols[cols.duplicated()].unique(): 
-        cols[cols == dup] = [f"{dup}_{i}" if i != 0 else dup for i in range(cols[cols == dup].count())]
-    return cols
-
-def extract_svr_data_from_pdf(pdf_path):
-    
-    print(f"[INFO] 🔄 Converting PDF to Excel (using pdfplumber): {pdf_path}")
-    
-    # 1. Fetch PDF bytes from S3
-    file_bytes = read_excel_from_s3(pdf_path, return_bytes=True)
-    
-    processed_dfs = []
-    
-    try:
-        with pdfplumber.open(BytesIO(file_bytes)) as pdf:
-            for page in pdf.pages:
-                # Extract tables from the current page
-                tables = page.extract_tables()
-                
-                for table in tables:
-                    # Convert raw list of lists to DataFrame
-                    df_raw = pd.DataFrame(table)
-                    
-                    if df_raw.empty:
-                        continue
-                        
-                    # 2. Apply your dynamic header logic
-                    header_row_index = None
-                    for i, row in df_raw.iterrows():
-                        row_str = row.astype(str).str.strip().str.upper()
-                        # Match your 'CMPNT_CODE' pattern or check for data density
-                        if "CMPNT_CODE" in row_str.values or row.notna().sum() >= 2:
-                            header_row_index = i
-                            break
-                    
-                    if header_row_index is not None:
-                        # Set header and clean
-                        df_raw.columns = df_raw.iloc[header_row_index].astype(str).str.strip()
-                        df_raw.columns = make_columns_unique(df_raw.columns)
-                        df = df_raw.iloc[header_row_index + 1:].reset_index(drop=True)
-                        processed_dfs.append(df)
-                    else:
-                        processed_dfs.append(df_raw)
-
-    except Exception as e:
-        print(f"[ERROR] ❗ pdfplumber failed to read PDF: {e}")
-        return pdf_path
-
-    if not processed_dfs:
-        print(f"[WARNING] ⚠️ No tables found in PDF: {pdf_path}")
-        return pdf_path
-
-    # 3. Consolidate tables (Aligning columns like your MTL logic)
-    base_columns = list(processed_dfs[0].columns)
-    extra_columns = []
-    for df in processed_dfs[1:]:
-        df.columns = make_columns_unique(df.columns)
-        for col in df.columns:
-            if col not in base_columns and col not in extra_columns:
-                extra_columns.append(col)
-    
-    final_columns = base_columns + extra_columns
-    aligned_dfs = [df.reindex(columns=final_columns) for df in processed_dfs]
-    consolidated_df = pd.concat(aligned_dfs, ignore_index=True)
-
-    # 4. Define output path and save
-    output_path = pdf_path.rsplit('.', 1)[0] + ".xlsx"
-    save_excel_to_s3(consolidated_df, output_path)
-    
-    print(f"[INFO] ✅ PDF converted and saved to: {output_path}")
-    return output_path
-    
-
-def extract_text_from_pdf(pdf_path):
-    full_text = ""
-    with pdfplumber.open(pdf_path) as pdf:
-        for page in pdf.pages:
-            text = page.extract_text()
-            if text:
-                full_text += text + "\n"
-    return full_text
-
-def extract_cat7_sbs_with_desc(text):
-    # Step 1: Find Cat 7 SB section
-    pattern = r'Incorporate.*Cat\s*7.*SB[’\'s]*:?(.*?)(?=\n\s*[a-z]\.|$)'
-    match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
-    
-    if not match:
-        return []
-
-    section_text = match.group(1)
-
-    # Step 2: Fix broken lines (VERY IMPORTANT for PDFs)
-    section_text = re.sub(r'\n+', ' ', section_text)
-
-    # Step 3: Extract SB + Description
-    matches = re.findall(r'(\d{2}-\d{4})\s*[–-]\s*(.*?)(?=\d{2}-\d{4}|$)', section_text)
-
-    results = [(m[0], m[1].strip()) for m in matches]
-
-    return results
-
-def extract_sbs_to_df(pdf_path):
-    all_rows = []
-    
-    with pdfplumber.open(pdf_path) as pdf:
-        # Extract text from all pages
-        full_text = ""
-        for page in pdf.pages:
-            full_text += page.extract_text() + "\n"
-
-    # 1. Locate the specific section starting with "Incorporate the following Cat 7 SB’s:"
-    # This regex looks for that exact phrase and stops at the next section (like "k." or "l.")
-    section_pattern = r"Incorporate the following Cat 7 SB’s:(.*?)(?=\n[a-z]\.\s|$)"
-    match = re.search(section_pattern, full_text, re.DOTALL | re.IGNORECASE)
-
-    if match:
-        section_content = match.group(1).strip()
-        
-        # 2. Extract bulleted lines (assuming bullets are •, -, or similar)
-        # It looks for a line starting with a bullet, captures the SB code, and the description
-        bullet_pattern = r"[•\-\*]\s*([\d-]+)\s*–?\s*(.*)"
-        lines = section_content.split('\n')
-        
-        for line in lines:
-            line_match = re.search(bullet_pattern, line.strip())
-            if line_match:
-                sb_code = line_match.group(1)
-                description = line_match.group(2)
-                all_rows.append({"sb": sb_code, "description": description})
-
-    # Create the DataFrame
-    df = pd.DataFrame(all_rows)
-    return df
-
-
-
-def convert_pdf_to_excel(pdf_path: str, key: str) -> str:
-    """
-    Reads a PDF from S3 using pdfplumber, 
-    extracts tables, and saves as a consolidated Excel.
-    """
-    
-    if key == "svr":
-        return extract_svr_data_from_pdf(pdf_path)
-    elif key == "wks":
-        # text = extract_text_from_pdf(pdf_path)
-        # data = extract_cat7_sbs_with_desc(text)
-    
-        # df = pd.DataFrame(data, columns=["SB", "Description"])
-        # Define output path and save
-        df = extract_sbs_to_df(pdf_path)
-        output_path = pdf_path.rsplit('.', 1)[0] + ".xlsx"
-        save_excel_to_s3(df, output_path)
-        print(f"[INFO] ✅ PDF converted and saved to: {output_path}")
-        return output_path
-        
-    
-    
-    
-    
-
-
-
-def consolidate_mtl_files(master_folder: str, esn: str) -> str | None:
-    import pandas as pd
-    billing_folder = f"{master_folder}/Billing/".strip("/") + "/"
-    all_files = list_files_in_s3(billing_folder)
-    esn_norm = normalize_string(str(esn))
-    # 🔹 Filter MTL files
-    mtl_files = [
-        f for f in all_files
-        if normalize_string(f.split("/")[-1]).startswith("mtl")
-        and normalize_string(f.split(".")[-1]).endswith("xlsx")
-    ]
-    if not mtl_files:
-        print(f"[WARNING] ❌ No MTL files found for ESN {esn}")
-        return None
-    dfs = []
-    base_columns = None  # column order from first file
-    extra_columns = []   # new columns found in later files
-    for idx_file, file_path in enumerate(mtl_files):
-        df_raw = read_excel_from_s3(file_path)
-        # 🔹 Find header row dynamically
-        header_row_index = None
-        for idx, row in df_raw.iterrows():
-            if row.astype(str).str.strip().eq("CMPNT_CODE").any():
-                header_row_index = idx
-                break
-        if header_row_index is None:
-            raise ValueError(
-                f"Header row with 'CMPNT_CODE' not found in {file_path}"
-            )
-        # 🔹 Set header dynamically
-        df_raw.columns = df_raw.iloc[header_row_index].astype(str).str.strip()
-        df = df_raw.iloc[header_row_index + 1:].reset_index(drop=True)
-        df.columns = df.columns.astype(str).str.strip()
-        if "CMPNT_CODE" not in df.columns:
-            raise ValueError(
-                f"'CMPNT_CODE' column missing after header adjustment in {file_path}"
-            )
-        # 🔹 Capture first file column order
-        if idx_file == 0:
-            base_columns = list(df.columns)
-        else:
-            # Find new columns not in base
-            for col in df.columns:
-                if col not in base_columns and col not in extra_columns:
-                    extra_columns.append(col)
-        dfs.append(df)
-    # 🔹 Final ordered column list
-    final_columns = base_columns + extra_columns
-    # 🔹 Align all dataframes to final column order
-    aligned_dfs = [
-        df.reindex(columns=final_columns)
-        for df in dfs
-    ]
-    consolidated_df = pd.concat(aligned_dfs, ignore_index=True)
-    # 🔹 Save consolidated file
-    output_filename = f"{esn} - Billing Request GENERATED.xlsx"
-    output_path = f"{billing_folder}{output_filename}"
-    save_excel_to_s3(consolidated_df, output_path)
-    print(
-        f"[INFO] ✅ Consolidated {len(mtl_files)} MTL files "
-        f"into {output_filename}"
-    )
-    return output_path
-
-
-# def check_required_files(master_folder: str, esn: str) -> dict[str, str]:
-#     results = {}
-#     esn_norm = normalize_string(str(esn))
- 
-#     for key, (subfolder, keyword) in EXPECTED_FILES.items():
-#         folder_path = f"{master_folder}/{subfolder}".strip("/") + "/"
-#         all_files = list_files_in_s3(folder_path)
- 
-#         filenames = [f.split("/")[-1] for f in all_files]
-#         keyword_norm = normalize_string(keyword)
- 
-#         # 🔹 Apply ESN filter ONLY for Billing folder
-#         if subfolder.lower() == "billing":
-#             esn_filtered = [
-#                 f for f in filenames
-#                 if esn_norm in normalize_string(f)
-#             ]
-#         else:
-#             esn_filtered = filenames  # ⛔ no ESN filtering
- 
-#         # 🔹 Apply keyword filtering
-#         matches = [
-#             f for f in esn_filtered
-#             if keyword_norm in normalize_string(f)
-#         ]
- 
-#         selected_file = None
- 
-#         if matches:
-#             if key == "internal":
-#                 non_alter = [f for f in matches if "alter" not in f.lower()]
-#                 selected_file = non_alter[0] if non_alter else matches[0]
-#             else:
-#                 selected_file = matches[0]
- 
-#             results[key] = f"{folder_path}{selected_file}"
-#         else:
-#             results[key] = None
-#             print(
-#                 f"[WARNING] ❌ Missing: {keyword} "
-#                 f"(ESN filter={'ON' if subfolder=='Billing' else 'OFF'}) "
-#                 f"in {folder_path}"
-#             )
- 
-#     return results
+  
 
 def check_required_files(master_folder: str, esn: str) -> dict[str, str]:
     results = {}
@@ -396,38 +112,18 @@ def check_required_files(master_folder: str, esn: str) -> dict[str, str]:
         selected_file = None
  
         if matches:
-            # Handle 'svr' and 'wks' logic (PDF to Excel conversion)
-            if key in ["svr", "wks"]:
-                selected_file = matches[0]
-                pdf_path = f"{folder_path}{selected_file}"
-                
-                # Check if it's actually a PDF before converting
-                if pdf_path.lower().endswith(".pdf"):
-                    final_path = convert_pdf_to_excel(pdf_path, key)
-                else:
-                    final_path = pdf_path
-                selected_file = Path(final_path).name
-            elif key == "internal":
+            if key == "internal":
                 non_alter = [f for f in matches if "alter" not in f.lower()]
                 selected_file = non_alter[0] if non_alter else matches[0]
             else:
                 selected_file = matches[0]
+ 
             results[key] = f"{folder_path}{selected_file}"
- 
         else:
-            # 🔹 SPECIAL FALLBACK ONLY FOR BILLING REQUEST
-            if key == "billing":
-                print("[INFO] 🔄 No Billing Request found. Trying MTL consolidation...")
-                consolidated_path = consolidate_mtl_files(master_folder, esn)
- 
-                if consolidated_path:
-                    results[key] = consolidated_path
-                    continue  # move to next expected file
- 
             results[key] = None
             print(
                 f"[WARNING] ❌ Missing: {keyword} "
-                f"(ESN filter={'ON' if subfolder.lower() == 'billing' else 'OFF'}) "
+                f"(ESN filter={'ON' if subfolder=='Billing' else 'OFF'}) "
                 f"in {folder_path}"
             )
  
@@ -442,6 +138,7 @@ def load_excel_sheets(filepath: str) -> dict[str, pd.DataFrame]:
     Keys = sheet names, Values = DataFrames.
     """
     dfs = {}
+ 
     if not filepath.lower().endswith((".xls", ".xlsx")):
         print(f"[WARNING] ⚠️ Skipping non-Excel file: {filepath}")
         return dfs
@@ -544,7 +241,6 @@ def get_dataframe_by_file_and_sheet(all_dataframes: dict[str, dict[str, pd.DataF
         raise ValueError(f"[ERROR] ❌ File key '{file_key}' not loaded or does not exist in all_dataframes.")
  
     file_sheets = all_dataframes[file_key]
-    # print(f"{file_key} -- {file_sheets.keys()}")
     if not file_sheets:
         raise ValueError(f"[ERROR] ❌ File '{file_key}' has no loaded sheets. Check if the Excel file is empty, corrupted, or unreadable.")
  
@@ -632,7 +328,7 @@ def find_first_data_row_in_df(df: pd.DataFrame, keyword: str) -> pd.DataFrame:
     return df
  
 # Extract Q_YEAR from timeliness tracker - timeliness sheet
-def extract_q_year_from_timeliness(result: dict) -> tuple[str, datetime, str, str, str, datetime]:
+def extract_q_year_from_timeliness(result: dict) -> tuple[str, datetime, str, str, str]:
     esn = result["esn"].strip().upper()
     engine_family = result["engine_family"].strip().upper()
  
@@ -688,15 +384,49 @@ def extract_q_year_from_timeliness(result: dict) -> tuple[str, datetime, str, st
     quarter = (induction_date.month - 1) // 3 + 1
     q_year = f"Q{quarter}_{induction_date.year}"
  
+    
+    # --------------------------------------------------
+    # Get Contract Month from Term Sheet
+    # --------------------------------------------------
+    term_df = get_dataframe_by_file_and_sheet(
+        all_dataframes=result["dataframes"],
+        file_key="contract",
+        sheet_name_substring="term sheet"
+    )
+    
+    term_df.columns = [col.strip().lower() for col in term_df.columns]
+    print(term_df.columns)
+    
+    contract_month_col = next((c for c in term_df.columns if "contract" in c and "month" in c), None)
+    
+    if not contract_month_col:
+        raise ValueError("Contract Month column not found in Term Sheet")
+    
+    contract_month_raw = term_df[contract_month_col].dropna().iloc[0]
+
+    import calendar
+ 
+    if isinstance(contract_month_raw, str):
+        contract_month = list(calendar.month_name).index(contract_month_raw.capitalize()) \
+            if contract_month_raw.capitalize() in calendar.month_name else \
+            list(calendar.month_abbr).index(contract_month_raw.capitalize())
+    else:
+        contract_month = int(contract_month_raw)
+
+
     # G3 Year logic
     g3_date = pd.to_datetime(latest_row[g3_col], errors="coerce")
- 
+    
     if pd.isna(g3_date):
         raise ValueError(f"G3 date missing for ESN {esn}")
     
-    g3_quarter = (g3_date.month - 1) // 3 + 1
-    # q_year_g3 = str(g3_date.year)
-    q_year_g3 = f"Q{g3_quarter}_{g3_date.year}"
+    # --------------------------------------------------
+    # Apply Contract Month Rule
+    # --------------------------------------------------
+    if g3_date.month >= contract_month:
+        g3_date = pd.Timestamp(year=g3_date.year + 1, month=1, day=1)
+
+    q_year_g3 = str(g3_date.year)
  
     # For customer logic use only the selected row
     customer_code, customer_first_word = get_customer_code_from_filtered_df(
@@ -705,11 +435,10 @@ def extract_q_year_from_timeliness(result: dict) -> tuple[str, datetime, str, st
  
     print("Selected Latest Induction Row:")
     print("Induction Date:", induction_date)
-    print("G3 Date:", g3_date)
     print("Q_YEAR (Induction):", q_year)
-    print("Q_YEAR_G3 (Quarter and Year Only):", q_year_g3)
+    print("Q_YEAR_G3 (Year Only):", q_year_g3)
  
-    return q_year, induction_date, customer_code, customer_first_word, q_year_g3, g3_date
+    return q_year, induction_date, customer_code, customer_first_word, q_year_g3
 
 
 def delete_files_in_folder(folder_path: str, pattern: str = "*", recursive: bool = False):
@@ -726,7 +455,6 @@ def delete_files_in_folder(folder_path: str, pattern: str = "*", recursive: bool
     """
     p = Path(folder_path)
     if not p.is_dir():
-        print(p)
         raise NotADirectoryError(f"Not a directory: {folder_path}")
  
     deleted, failed = [], []
@@ -743,167 +471,56 @@ def delete_files_in_folder(folder_path: str, pattern: str = "*", recursive: bool
     return deleted, failed
  
  
-# def get_latest_clp_file(master_folder: str, q_year: str) -> str:
-#     """
-#     Now selects Parts Catalog file based only on YEAR (q_year_g3).
-#     No quarter logic. No induction date comparison.
-#     """
-
-#     # Build S3 folder path
-#     catalog_folder = f"{master_folder}/Catalog".strip("/")
-#     print("Catalog Path:", catalog_folder)
+def get_latest_clp_file(master_folder: str, q_year: str) -> str:
+    """
+    Now selects Parts Catalog file based only on YEAR (q_year_g3).
+    No quarter logic. No induction date comparison.
+    """
  
-#     # List all files under folder_path in S3
-#     all_files_s3 = list_files_in_s3(catalog_folder)
+    # Build S3 folder path
+    catalog_folder = f"{master_folder}/Catalog".strip("/")
+    print("Catalog Path:", catalog_folder)
  
-#     # Extract filenames only
-#     all_files = [
-#         f[len(catalog_folder)+1:] if f.startswith(catalog_folder + "/") else f
-#         for f in all_files_s3
-#     ]
+    # List all files under folder_path in S3
+    all_files_s3 = list_files_in_s3(catalog_folder)
  
-#     print("All filenames:", all_files)
+    # Extract filenames only
+    all_files = [
+        f[len(catalog_folder)+1:] if f.startswith(catalog_folder + "/") else f
+        for f in all_files_s3
+    ]
  
-#     EXTS = (".xlsx", ".xlsm", ".xls")
-#     target_year = q_year.strip()
+    print("All filenames:", all_files)
  
-#     candidates = []
- 
-#     for f in all_files:
-#         fl = f.lower()
- 
-#         if not fl.endswith(EXTS):
-#             continue
- 
-#         # Match pattern: "2024 - Parts Catalog.xlsx"
-#         if target_year in f and "parts" in fl and "catalog" in fl:
-#             candidates.append(f)
- 
-#     if not candidates:
-#         raise FileNotFoundError(
-#             f"No Parts Catalog file found for year {q_year} in {catalog_folder}"
-#         )
- 
-#     # If multiple matches exist, choose latest alphabetically
-#     chosen = sorted(candidates)[-1]
- 
-#     print(f"[INFO] ✅ Selected Parts Catalog file: {chosen}")
- 
-#     return f"{catalog_folder}/{chosen}"
-
-def get_latest_clp_file(master_folder: str, q_year: str, induction_date: datetime) -> str:
-
-    # clp_folder = os.path.join(master_folder, "Catalog")
-    # all_files = os.listdir(clp_folder)
-    # ✅ Build folder path for S3
-    # clp_folder = f"{master_folder}/{"Catalog"}".strip("/")
-    clp_folder = f"{master_folder}/Catalog".strip("/") 
-    print("CLP Path",clp_folder)
-
-    # ✅ List all files under folder_path in S3
-    all_files_s3 = list_files_in_s3(clp_folder)
-    # print("All files with S3 path:", all_files_s3)
- 
-    # ✅ Extract only the filenames (remove folder prefix) without using os
-    all_files = [f[len(clp_folder)+1:] if f.startswith(clp_folder+"/") else f for f in all_files_s3]
-    print("All filenames only:", all_files)
-
-    candidates = []
     EXTS = (".xlsx", ".xlsm", ".xls")
+    target_year = q_year.strip()
  
-    def norm(s: str) -> str:
-        # drop non-alphanum, lower-case, so "Q2_2025" ~ "q2-2025"
-        return re.sub(r"[^0-9A-Za-z]+", "", (s or "")).lower()
- 
-    target = norm(q_year)
-    # Prefer dates that appear *after* an 'EFF' token, but fallback to any date in the name.
-
-    # Patterns: day-MONTH-year (short/full month, ordinals OK), ISO-like yyyy-mm-dd, month-day-year
-    eff_after_patterns = [
-        r'(?i)eff[_\- ]+(\d{1,2}(?:st|nd|rd|th)?[_\- ][A-Za-z]{3,9}[_\- ]\d{4})',
-        r'(?i)eff[_\- ]+(\d{4}[_\- ]\d{2}[_\- ]\d{2})',
-        r'(?i)eff[_\- ]+([A-Za-z]{3,9}[_\- ]\d{1,2}(?:st|nd|rd|th)?[_\- ]\d{4})',
-    ]
-
-    any_date_patterns = [
-        r'(?i)(\d{1,2}(?:st|nd|rd|th)?[_\- ][A-Za-z]{3,9}[_\- ]\d{4})',
-        r'(?i)(\d{4}[_\- ]\d{2}[_\- ]\d{2})',
-        r'(?i)([A-Za-z]{3,9}[_\- ]\d{1,2}(?:st|nd|rd|th)?[_\- ]\d{4})',
-    ]
-
-    fmts = ("%d-%b-%Y", "%d-%B-%Y", "%Y-%m-%d", "%b-%d-%Y", "%B-%d-%Y")
- 
-    def parse_date_from_name(name: str):
-
-        def try_token(token: str):
-            token = token.replace("_", "-")
-            token = re.sub(r'(?i)(st|nd|rd|th)', '', token)
-
-            for fmt in fmts:
-                try:
-                    return datetime.strptime(token, fmt)
-
-                except ValueError:
-                    pass
-
-            return None
- 
-        # 1) Try immediately after EFF
-        for pat in eff_after_patterns:
-            m = re.search(pat, name, flags=re.IGNORECASE)
-            if m:
-                d = try_token(m.group(1))
-                if d:
-                    return d
-
-        # 2) Fallback: any date-like token
-        for pat in any_date_patterns:
-            m = re.search(pat, name, flags=re.IGNORECASE)
-
-            if m:
-                d = try_token(m.group(1))
-
-                if d:
-                    return d
-
-        return None
+    candidates = []
  
     for f in all_files:
         fl = f.lower()
-
-        if not fl.startswith("clp_"):
-            continue
-
-        if not f.lower().endswith(EXTS):
-            continue
-
-        if target not in norm(f):
+ 
+        if not fl.endswith(EXTS):
             continue
  
-        eff = parse_date_from_name(f)
-
-        if eff:
-            candidates.append((eff, f))
+        # Match pattern: "2024 - Parts Catalog.xlsx"
+        if target_year in f and "parts" in fl and "catalog" in fl:
+            candidates.append(f)
  
     if not candidates:
-        raise FileNotFoundError(f"No CLP files found for {q_year} in {clp_folder}")
+        raise FileNotFoundError(
+            f"No Parts Catalog file found for year {q_year} in {catalog_folder}"
+        )
  
-    # Prefer latest ≤ induction; else latest in quarter
-    past_or_equal = [(d, f) for d, f in candidates if d <= induction_date]
-
-    if past_or_equal:
-        chosen = max(past_or_equal, key=lambda x: x[0])[1]
-        print(f"[INFO] ✅ Selected CLP (latest ≤ induction in {q_year}): {chosen}")
-
-    else:
-        chosen = max(candidates, key=lambda x: x[0])[1]
-        print(f"[INFO] ⚠️ No EFF ≤ induction; picked latest in {q_year}: {chosen}")
-
-    # return os.path.join(clp_folder, chosen)
-    return f"{clp_folder}/{chosen}"
+    # If multiple matches exist, choose latest alphabetically
+    chosen = sorted(candidates)[-1]
+ 
+    print(f"[INFO] ✅ Selected Parts Catalog file: {chosen}")
+ 
+    return f"{catalog_folder}/{chosen}"
 
 # Merge columns in CLP
-def create_pn_clp_lookup_column(clp_df: pd.DataFrame, keyword2: str) -> pd.DataFrame:
+def create_pn_clp_lookup_column(clp_df: pd.DataFrame) -> pd.DataFrame:
     df = clp_df.copy()
     print("Original columns:", df.columns)
  
@@ -913,10 +530,10 @@ def create_pn_clp_lookup_column(clp_df: pd.DataFrame, keyword2: str) -> pd.DataF
     part_col = next((col for col in df.columns if "part" in col and "number" in col), None)
  
     # Step 2: Detect CLP column (price column)
-    clp_col = next((col for col in df.columns if keyword2 in col), None)
+    clp_col = next((col for col in df.columns if "price" in col), None)
  
     if not part_col or not clp_col:
-        raise ValueError(f"Could not detect both 'part number' and '{keyword2}' columns.")
+        raise ValueError("Could not detect both 'part number' and 'CLP' columns.")
  
     print(f"[INFO] Part Column Detected: {part_col}")
     print(f"[INFO] CLP Column Detected: {clp_col}")
@@ -934,48 +551,6 @@ def create_pn_clp_lookup_column(clp_df: pd.DataFrame, keyword2: str) -> pd.DataF
  
     return df
 
-
-def get_beat_lookup(result: dict) -> pd.DataFrame:
-    try:
-        beat_df = get_dataframe_by_file_and_sheet(
-            all_dataframes=result["dataframes"],
-            file_key="beat",
-            sheet_name_substring=""  # only 1 sheet
-        )
-    except Exception:
-        return pd.DataFrame(columns=["part_lookup", "beat_lookup"])
- 
-    beat = beat_df.copy()
-    beat.columns = [str(c).strip().lower() for c in beat.columns]
- 
-    if "part_nbr" not in beat.columns or "po_value" not in beat.columns:
-        return pd.DataFrame(columns=["part_lookup", "beat_lookup"])
- 
-    beat["part_lookup"] = beat["part_nbr"].astype(str).str.strip()
-    beat["beat_lookup"] = pd.to_numeric(beat["po_value"], errors="coerce")
- 
-    return beat[["part_lookup", "beat_lookup"]]
-
-def get_incora_lookup(result: dict) -> pd.DataFrame:
-    try:
-        incora_df = get_dataframe_by_file_and_sheet(
-            all_dataframes=result["dataframes"],
-            file_key="incora",
-            sheet_name_substring=""  # only 1 sheet
-        )
-    except Exception:
-        return pd.DataFrame(columns=["part_lookup", "incora_lookup"])
- 
-    incora = incora_df.copy()
-    incora.columns = [str(c).strip().lower() for c in incora.columns]
- 
-    if "part number" not in incora.columns or "pattonair rfq" not in incora.columns:
-        return pd.DataFrame(columns=["part_lookup", "incora_lookup"])
- 
-    incora["part_lookup"] = incora["part number"].astype(str).str.strip()
-    incora["incora_lookup"] = pd.to_numeric(incora["pattonair rfq"], errors="coerce")
- 
-    return incora[["part_lookup", "incora_lookup"]]
 
 # Merge columns in Billing request
 def merge_billing_with_clp(result: dict, clp_df: pd.DataFrame, pipeline_type) -> pd.DataFrame:
@@ -996,8 +571,8 @@ def merge_billing_with_clp(result: dict, clp_df: pd.DataFrame, pipeline_type) ->
     # ---------------------------
     # Ensure pn_clp_lookup exists
     # ---------------------------
-    if "clp" in clp.columns:
-        clp["pn_clp_lookup"] = pd.to_numeric(clp["clp"], errors="coerce")
+    if "price" in clp.columns:
+        clp["pn_clp_lookup"] = pd.to_numeric(clp["price"], errors="coerce")
     else:
         clp["pn_clp_lookup"] = 0.0
  
@@ -1006,14 +581,9 @@ def merge_billing_with_clp(result: dict, clp_df: pd.DataFrame, pipeline_type) ->
  
     # Detect columns
     material_col = next((col for col in billing.columns if "material" in col or "part" in col), None)
-    unit_price_col = next((col for col in billing.columns if "price" in col), None)
-    qty_col = next((c for c in billing.columns if "quantity" in c), None)
+    unit_price_col = next((col for col in billing.columns if col.strip() == "cost"), None)
+    qty_col = next((c for c in billing.columns if "target" in c and "quantity" in c), None)
     part_col_clp = next((col for col in clp.columns if "part" in col or "desc" in col or "description" in col), None)
-
-    print(material_col)
-    print(unit_price_col)
-    print(qty_col)
-    print(part_col_clp)
  
     if not material_col or not part_col_clp:
         raise ValueError("Required columns not found for merge.")
@@ -1027,49 +597,15 @@ def merge_billing_with_clp(result: dict, clp_df: pd.DataFrame, pipeline_type) ->
         right_on=part_col_clp,
         how="left"
     )
-
-    # ----------------------------------------
-    # BEAT & INCORA FALLBACK LOGIC
-    # ----------------------------------------
- 
-    if pipeline_type.lower() != "vendor":
- 
-        # Normalize billing material column for matching
-        merged_df1["part_lookup"] = merged_df1[material_col].astype(str).str.strip()
- 
-        # 🔹 BEAT lookup
-        beat_lookup_df = get_beat_lookup(result)
-        merged_df1 = merged_df1.merge(
-            beat_lookup_df,
-            on="part_lookup",
-            how="left"
-        )
- 
-        # 🔹 Incora lookup
-        incora_lookup_df = get_incora_lookup(result)
-        merged_df1 = merged_df1.merge(
-            incora_lookup_df,
-            on="part_lookup",
-            how="left"
-        )
- 
-        # Apply hierarchical fallback
-        merged_df1["matl_clp_lookup"] = (
-            merged_df1["pn_clp_lookup"]
-                .where(merged_df1["pn_clp_lookup"].notna() & merged_df1["pn_clp_lookup"].ne(0))
-                .fillna(merged_df1["beat_lookup"])
-                .fillna(merged_df1["incora_lookup"])
-        )
  
     # ----------------------------------------
     # Guarantee pn_clp_lookup exists ALWAYS
     # ----------------------------------------
     if "pn_clp_lookup" not in merged_df1.columns:
         merged_df1["pn_clp_lookup"] = 0.0
-        merged_df1["matl_clp_lookup"] = merged_df1["pn_clp_lookup"]
  
     # Compute matl_clp_lookup
-    # merged_df1["matl_clp_lookup"] = merged_df1["pn_clp_lookup"]
+    merged_df1["matl_clp_lookup"] = merged_df1["pn_clp_lookup"]
  
     fallback = merged_df1.apply(
         lambda r: (r[unit_price_col] / r[qty_col])
@@ -1096,8 +632,8 @@ def compute_extended_price(billing_df: pd.DataFrame, pipeline_type) -> pd.DataFr
  
     # Detect necessary columns
     clp_lookup_col = next((col for col in df.columns if "matl_clp_lookup" in col), None)
-    qty_col = next((col for col in df.columns if "quantity" in col), None)
-    unit_price_col = next((col for col in df.columns if "price" in col), None)
+    qty_col = next((col for col in df.columns if "target" in col and "quantity" in col), None)
+    unit_price_col = next((col for col in df.columns if col.strip().lower() == "cost"), None)
     # unit_price_col = next((col for col in df.columns if "cost" in col), None)
 
     # if pipeline_type == "vendor":
@@ -1145,195 +681,119 @@ def compute_extended_price(billing_df: pd.DataFrame, pipeline_type) -> pd.DataFr
 # Extract LLP & NON-LLP Cost Categories from the Contract and flag them
 def apply_cost_category_flags(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Contract-driven cost category validation.
-    If billing cost category not valid, fallback to STOCK_CLASS mapping.
+    Assigns cost category flags (LLP_CC, NON_LLP_CC, CUST_FUR_MATL_CC, MATL_CC)
+    to billing_df based on contract cost categories. Includes a second-pass override
+    for stubborn categories like SCC-CONSUMABLE-AERO.
     """
  
-    # 🔹 Load contract sheet
+    # Step 1: Load Cost Category sheet from Contract Summary
     contract_df = get_dataframe_by_file_and_sheet(
         all_dataframes=result["dataframes"],
         file_key="contract",
-        sheet_name_substring="cost category wales"
+        sheet_name_substring="cost category"
     )
- 
+
     contract_df.columns = [col.strip().lower() for col in contract_df.columns]
+    # print("sheet_name_substring=cost category : ", contract_df.columns)
  
-    # 🔹 Identify required columns
+    # Step 2: Extract all cost category values into a list
     cc_col = next((col for col in contract_df.columns if "cost" in col and "category" in col), None)
-    stock_class_col_contract = next((col for col in contract_df.columns if "stock" in col and "class" in col), None)
- 
+
     if not cc_col:
         raise ValueError("Could not locate 'Cost Category' column in contract summary.")
+
+    cost_categories = contract_df[cc_col].dropna().astype(str).str.strip().tolist()
+    print("cost categories",cost_categories)
+    
  
-    if not stock_class_col_contract:
-        raise ValueError("Could not locate 'Stock Class' column in contract summary.")
+    # --- Normalization helper ---
+    def normalize_cc(cc: str) -> str:
+        if cc is None:
+            return ""
+        return (
+            str(cc)
+            .replace("–", "-").replace("—", "-")   # normalize dashes
+            .replace("\u00A0", " ")                # non-breaking space
+            .strip()
+        )
  
-    # 🔹 Step 1: Get unique uppercase cost categories
-    contract_df[cc_col] = contract_df[cc_col].astype(str).str.strip().str.upper()
-    cost_categories = set(contract_df[cc_col].dropna().unique())
+    # Step 3: Build sets
+    LLP_CC = [
+        cc for cc in cost_categories
+        if any(tag in cc for tag in [
+            "SCC-LLP-NEW-GE",
+            "SCC-LLP-USED-LP",
+            "SCC-LLP-USED-GE"
+        ])
+    ]
+
+    NON_LLP_CC = [
+        cc for cc in cost_categories
+        if any(tag in cc for tag in [
+            "SCC-MATL-NEW-LP",
+            "SCC-MATL-NEW-GE",
+            "SCC-MATL-NEW-LP-MOR",
+            "SCC-MATL-NEW-GE-MOR",
+            "SCC-MATL-NEW-SCRAPREP",
+            "SCC-CONSUMABLE-AERO",
+            "SCC-CONSUMABLE-NON-AERO"
+        ])
+    ]
+
+    CUST_FUR_MATL_CC = [
+        cc for cc in cost_categories
+        if any(tag in cc for tag in ["SCC-MATL-CUSTOMER", "SCC-MATL-CUST-SCRAPREP"])
+    ]
+
+    MATL_CC = [
+        cc for cc in cost_categories
+        if any(tag in cc for tag in ["SCC-MATL-USED-LP", "SCC-MATL-MLIP", "SCC-MATL-USED-GE"]) # "SCC-LLP-USED-LP",
+    ]
  
-    # 🔹 Normalize contract stock_class
-    contract_df[stock_class_col_contract] = (
-        contract_df[stock_class_col_contract]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-    )
+    LLP_CC_set = {normalize_cc(cc) for cc in LLP_CC}
+    NON_LLP_CC_set = {normalize_cc(cc) for cc in NON_LLP_CC}
+    CUST_FUR_MATL_CC_set = {normalize_cc(cc) for cc in CUST_FUR_MATL_CC}
+    MATL_CC_set = {normalize_cc(cc) for cc in MATL_CC}
  
-    # 🔹 Build stock_class → cost_category mapping
-    stock_to_cc_map = dict(
-        zip(contract_df[stock_class_col_contract], contract_df[cc_col])
-    )
- 
-    # --------------------------------------
-    # 🔹 Process Billing Data
-    # --------------------------------------
- 
+    # Step 4: Build dictionary lookup
+    category_map = {}
+    category_map.update({cc: "LLP_CC" for cc in LLP_CC_set})
+    category_map.update({cc: "NON_LLP_CC" for cc in NON_LLP_CC_set})
+    category_map.update({cc: "CUST_FUR_MATL_CC" for cc in CUST_FUR_MATL_CC_set})
+    category_map.update({cc: "MATL_CC" for cc in MATL_CC_set})    
+
+    # print("NON_LLP_CC_set : ", NON_LLP_CC_set)
+
+    # Step 5: Prepare billing df
     df = billing_df.copy()
     df.columns = [col.strip().lower() for col in df.columns]
- 
-    cost_cat_col = next((col for col in df.columns if "category" in col), None)
-    stock_class_col_billing = next((col for col in df.columns if "stock" in col and "class" in col), None)
- 
+    cost_cat_col = next((col for col in df.columns if "cost" in col and "category" in col), None)
+
     if not cost_cat_col:
         raise ValueError("Could not find 'Cost Category' column in billing data.")
  
-    if not stock_class_col_billing:
-        raise ValueError("Could not find 'Stock Class' column in billing data.")
+    # First pass assignment
+    df["cc_flag"] = df[cost_cat_col].map(lambda x: category_map.get(normalize_cc(x), "UNKNOWN"))
  
-    # Normalize billing columns
-    df[cost_cat_col] = df[cost_cat_col].astype(str).str.strip().str.upper()
-    df[stock_class_col_billing] = df[stock_class_col_billing].astype(str).str.strip().str.upper()
+    # --- Step 6: Second pass strict corrections ---
+    df["_cc_norm"] = df[cost_cat_col].astype(str).map(normalize_cc)
  
-    # 🔹 Step 2 & 3: Assign cc_flag
-    def resolve_cost_category(row):
-        billing_cc = row[cost_cat_col]
-        billing_stock = row[stock_class_col_billing]
+    forced_map = {
+        "SCC-CONSUMABLE-AERO": "NON_LLP_CC",
+        "SCC-CONSUMABEL-AERO": "NON_LLP_CC",
+    }
  
-        # If valid cost category
-        if billing_cc in cost_categories:
-            return billing_cc
+    df["cc_flag"] = df.apply(
+        lambda row: forced_map.get(row["_cc_norm"], row["cc_flag"]),
+        axis=1
+    )
+    
+    df.drop(columns=["_cc_norm"], inplace=True)
  
-        # Fallback using stock class
-        if billing_stock in stock_to_cc_map:
-            return stock_to_cc_map[billing_stock]
- 
-        # If nothing matches
-        return "UNKNOWN"
- 
-    df["cc_flag"] = df.apply(resolve_cost_category, axis=1)
+    # Step 7: Filter out unknowns
     removed_unknown_cc_df = df[df["cc_flag"] != "UNKNOWN"].copy()
-    removed_unknown_cc_df.to_excel("cost_category_test.xlsx", index = False)
- 
-    return removed_unknown_cc_df
+    return removed_unknown_cc_df #WLogicccccccc
 
-def apply_module_identification(result: dict, contract_cost_category: pd.DataFrame) -> pd.DataFrame:
-    """
-    Identifies and assigns Module column based on CMPNT_CODE logic with CC Part Master lookup.
-    
-    Logic:
-    1. If CMPNT_CODE is valid 21X–63X, use it directly
-    2. If CMPNT_CODE is BFX, use 21X
-    3. If CMPNT_CODE is not in 21X–63X range, lookup PART_NBR in CC Part Master to get MINOR_MODULE
-    4. Fallback to ACC_QEC if lookup returns no module
-    5. Final fallback to MINOR_MODULE in input data
-    """
- 
-    df = contract_cost_category.copy()
- 
-    # 🔹 Normalize column names
-    df.columns = [col.strip().lower() for col in df.columns]
- 
-    # 🔹 Load CC Part Master (CC Part Number sheet)
-    cc_parts_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key="contract",
-        sheet_name_substring="cc part"
-    )
-    cc_parts_df.columns = [col.strip().lower() for col in cc_parts_df.columns]
- 
-    # 🔹 Detect columns in CC Part Master
-    cc_part_num_col = next((col for col in cc_parts_df.columns if "part" in col and "num" in col), None)
-    cc_minor_module_col = next((col for col in cc_parts_df.columns if "minor" in col and "module" in col), None)
- 
-    if not cc_part_num_col or not cc_minor_module_col:
-        raise ValueError("Could not find required columns in CC Part Number sheet (PART_NUM, MINOR_MODULE).")
- 
-    # 🔹 Create lookup map from CC Part Master: PART_NUM -> MINOR_MODULE
-    cc_parts_df[cc_part_num_col] = cc_parts_df[cc_part_num_col].astype(str).str.strip()
-    cc_parts_df[cc_minor_module_col] = cc_parts_df[cc_minor_module_col].astype(str).str.strip()
-    
-    part_to_module_map = dict(
-        zip(cc_parts_df[cc_part_num_col], cc_parts_df[cc_minor_module_col])
-    )
- 
-    # 🔹 Dynamically detect required columns in input dataframe
-    cmpnt_col = next((col for col in df.columns if "cmpnt" in col and "code" in col), None)
-    part_nbr_col = next((col for col in df.columns if "part" in col and "nbr" in col), None)
-    acc_qec_col = next((col for col in df.columns if "acc" in col and "qec" in col), None)
-    minor_module_col = next((col for col in df.columns if "minor" in col and "module" in col), None)
- 
-    if not cmpnt_col:
-        raise ValueError("Could not find 'CMPNT_CODE' column in dataframe.")
-    if not part_nbr_col:
-        raise ValueError("Could not find 'PART_NBR' column in dataframe.")
-    if not acc_qec_col:
-        raise ValueError("Could not find 'ACC_QEC' column in dataframe.")
-    if not minor_module_col:
-        raise ValueError("Could not find 'MINOR_MODULE' column in dataframe.")
- 
-    # 🔹 Normalize relevant values
-    df[cmpnt_col] = df[cmpnt_col].astype(str).str.strip().str.upper()
-    df[part_nbr_col] = df[part_nbr_col].astype(str).str.strip()
-    df[acc_qec_col] = df[acc_qec_col].astype(str).str.strip()
-    df[minor_module_col] = df[minor_module_col].astype(str).str.strip()
- 
-    # 🔹 Regex for valid modules (21X–63X)
-    module_pattern = re.compile(r"^(2[1-9]|[3-5][0-9]|6[0-3])X$")
- 
-    def resolve_module(row):
-        cmpnt = row[cmpnt_col]
- 
-        # Case 1: Valid 21X–63X → use directly
-        if module_pattern.match(cmpnt):
-            return cmpnt
- 
-        # Case 2: BFX → convert to 21X
-        if cmpnt == "BFX":
-            return "21X"
- 
-        # Case 3: CMPNT_CODE is not 21X–63X → lookup PART_NBR in CC Part Master
-        part_nbr = row[part_nbr_col]
-        if part_nbr and part_nbr in part_to_module_map:
-            module_from_master = part_to_module_map[part_nbr]
-            if module_from_master and module_from_master.upper() not in ["#N/A", "NAN", "NONE", ""]:
-                return module_from_master
- 
-        # Case 4: Fallback to ACC_QEC
-        acc_qec_val = row[acc_qec_col]
-        if acc_qec_val and acc_qec_val.upper() not in ["#N/A", "NAN", "NONE"]:
-            return acc_qec_val
- 
-        # Case 5: Final fallback to MINOR_MODULE in input data
-        return row[minor_module_col]
-
-    # Create ATA_LONG column
-    def compute_ata_long(module_val):
-        if pd.isna(module_val):
-            return None
-        module_val = str(module_val).strip().upper()
-    
-        # Match modules like 21X–63X
-        if module_pattern.match(module_val):
-            module_num = module_val.replace("X", "")
-            return "72" + module_num
-        return None
- 
-    df["module"] = df.apply(resolve_module, axis=1)
-    df["ata_long"] = df["module"].apply(compute_ata_long)
-    df.to_excel("module_identified_test.xlsx", index = False)
- 
-    return df
 
 # Assign Discounts for LLP & NON-LLP - Cost categories from the contract
 def apply_discount_from_contract(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
@@ -1363,7 +823,7 @@ def apply_discount_from_contract(result: dict, billing_df: pd.DataFrame) -> pd.D
     # Step 4: Apply mapping to billing DataFrame based on actual Cost Category value
     df = billing_df.copy()
     df.columns = [col.strip().lower() for col in df.columns]
-    billing_cost_col = next((col for col in df.columns if "category" in col), None)
+    billing_cost_col = next((col for col in df.columns if "cost" in col and "category" in col), None)
  
     if not billing_cost_col:
         raise ValueError("Could not find 'Cost Category' in billing data.")
@@ -1383,7 +843,7 @@ def compute_discount_amount(df: pd.DataFrame) -> pd.DataFrame:
  
     # Detect relevant columns
     clp_lookup_col = next((col for col in billing.columns if "matl_clp_lookup" in col), None)
-    qty_col = next((col for col in billing.columns if "quantity" in col), None)
+    qty_col = next((col for col in billing.columns if "target" in col and "quantity" in col), None)
     discount_rate_col = next((col for col in billing.columns if col == "discount"), None)
  
     if not clp_lookup_col or not qty_col or not discount_rate_col:
@@ -1407,75 +867,7 @@ def compute_discount_amount(df: pd.DataFrame) -> pd.DataFrame:
  
     # print("[INFO] ✅ Computed 'discount_amount' using MATL_CLP_LOOKUP * Target Quantity * Discount Rate.")
     return billing
-
-def process_to_bill_customer_material(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Determines handling fee eligibility for NCOP materials based on WO codes 
-    and MRB status.
-    """
-    # 1. Validation: Check if input is not empty
-    if df.empty:
-        logging.warning("The input DataFrame is empty.")
-        return df
-
-    try:
-        # 2. Standardize Column Headers (lowercase and strip spaces)
-        df.columns = df.columns.str.strip().str.lower()
-        
-        # 3. Check for Required Columns
-        required_cols = ['stock_class', 'a_srs_wo', 'iss_reason_txt', 'part_nbr']
-        missing = [col for col in required_cols if col not in df.columns]
-        if missing:
-            raise KeyError(f"Missing required columns: {missing}. Found: {list(df.columns)}")
-
-        # 4. Clean Data for comparison
-        clean_wo = df['a_srs_wo'].astype(str).fillna('').str.strip().str.upper()
-        clean_reason = df['iss_reason_txt'].astype(str).fillna('').str.strip().str.lower()
-        
-        # 5. Identify "A + MRB" parts reference list
-        # Filtering the whole DF to find parts that ever had an 'A' WO with 'MRB at Vendor'
-        mrb_parts = set(df[
-            (clean_wo.str.startswith('A')) & 
-            (clean_reason == "mrb at vendor")
-        ]['part_nbr'].unique())
-
-        # 6. Logic function for row-wise application
-        def determine_status(row):
-            try:
-                stock_val = str(row['stock_class']).strip().upper()
-                
-                # Only process NCOP
-                if stock_val != 'NCOP':
-                    return ""
-                
-                wo_val = str(row['a_srs_wo']).strip().upper()
-                
-                if wo_val.startswith('A'):
-                    return 'exclude'
-                
-                elif wo_val.startswith('C'):
-                    # Check against the pre-calculated set of MRB parts
-                    return 'include' if row['part_nbr'] in mrb_parts else 'exclude'
-                
-                return ""
-            except Exception as e:
-                logging.error(f"Error processing row with Part: {row.get('part_nbr')}: {e}")
-                return "error"
-
-        # 7. Apply the logic
-        df['handling_fee_eligible'] = df.apply(determine_status, axis=1)
-        
-        return df
-
-    except KeyError as e:
-        logging.error(f"Column Mapping Error: {e}")
-        raise
-    except Exception as e:
-        logging.error(f"An unexpected error occurred during processing: {e}")
-        raise
-
-
-
+ 
 
 def apply_handling_fees(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
     q_year, induction_date, cust_name, customer_first_word,q_year_g3 = extract_q_year_from_timeliness(result)
@@ -1512,6 +904,12 @@ def apply_handling_fees(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
     if not all([cost_cat_col, fee_col, max_part_col, max_set_col,
                 billing_cost_cat_col, clp_col, qty_col, part_keyword_col]):
         raise ValueError("Required columns not found for handling fee logic.")
+ 
+    cols_to_remove = [fee_col, max_part_col, max_set_col]
+    cols_to_remove = [c for c in cols_to_remove if c and c in billing.columns]
+
+    if cols_to_remove:
+        billing.drop(columns = cols_to_remove, inplace = True)
  
     # 2) Merge contract fee setup onto billing lines
     billing = billing.merge(
@@ -1802,7 +1200,7 @@ def is_united_airlines(series: pd.Series) -> pd.Series:
         series
         .astype(str)
         .str.strip()
-        .str.contains(r"\AVIANCA\s+AIRLINES\b", case=False, na=False)
+        .str.contains(r"AVIANCA\s+AIRLINES\b", case=False, na=False)
     )
     
 
@@ -1812,15 +1210,15 @@ def compute_total_price(df: pd.DataFrame, cust_name, esn, q_year, result, custom
     billing.columns = [c.strip().lower() for c in billing.columns]
  
     # --- detect columns (robustly) ---
-    material_col   = next((c for c in billing.columns if "part" in c), None)
-    description_col= next((c for c in billing.columns if "descr" in c), None)
+    material_col   = next((c for c in billing.columns if "material" in c), None)
+    description_col= next((c for c in billing.columns if "description" in c), None)
     ext_price_col  = next((c for c in billing.columns if "extended_price" in c), None)
     handling_col   = next((c for c in billing.columns if "handling_fee" in c), None)
     contract_handling_fee = next((c for c in billing.columns if "handling fee" in c), None)
     discount_col   = next((c for c in billing.columns if "discount_amount" in c), None)
     cost_col       = next((c for c in billing.columns if c.strip().lower() == "cost"), None) #next((c for c in billing.columns if c == "cost"), None)
     clp_col        = next((c for c in billing.columns if "matl_clp_lookup" in c), None)
-    cost_cat_col   = next((c for c in billing.columns if "cc_flag" in c), None)
+    cost_cat_col   = next((c for c in billing.columns if "cost" in c and "category" in c), None)
     ata_long_col   = next((c for c in billing.columns if "ata_long" in c), None)
     qty_col        = next((c for c in billing.columns if "target quantity" in c), None)
     vendor_col     = next((c for c in billing.columns if "vendor description" in c), None)
@@ -1830,7 +1228,6 @@ def compute_total_price(df: pd.DataFrame, cust_name, esn, q_year, result, custom
             raise ValueError("Missing required columns for total price computation.")
     else:
         if not all([material_col, description_col, ext_price_col, handling_col, discount_col, clp_col, cost_cat_col]):
-            print([material_col, description_col, ext_price_col, handling_col, discount_col, clp_col, cost_cat_col])
             raise ValueError("Missing required columns for total price computation.")
         
     # normalize merge keys
@@ -1907,8 +1304,8 @@ def compute_total_price(df: pd.DataFrame, cust_name, esn, q_year, result, custom
     # ✅ FORCE zero for CFE + non-United Airlines (business rule)
     mask_no_united_out = (
     out_df[cost_cat_col].astype(str).str.upper().isin(cfe_cost_cat)
-& ~is_united_airlines(out_df[vendor_col])
-)
+    & ~is_united_airlines(out_df[vendor_col])
+    )
     
     out_df.loc[mask_no_united_out, "total_price"] = 0
     
@@ -2000,13 +1397,13 @@ def compute_vendor_total_price(billing_df: pd.DataFrame) -> pd.DataFrame:
 def enrich_with_part_keywords(result: dict, main_df: pd.DataFrame, pipeline_type: str) -> pd.DataFrame:
     # print(f"[INFO] 🔍 Enriching Genpact Part Keywords for {pipeline_type} pipeline...")
  
-    # Load the CC Part Number sheet (now contains keyword / ATA / module info)
+    # Load the CC Part Number sheet
     cc_parts_df = get_dataframe_by_file_and_sheet(
         all_dataframes=result["dataframes"],
         file_key="contract",
         sheet_name_substring="cc part"
     )
-    # Normalize column names
+            # Normalize column names
     cc_parts_df.columns = [col.strip().lower() for col in cc_parts_df.columns]
     # print("contract_cc-columns",cc_parts_df.columns)
     
@@ -2015,69 +1412,38 @@ def enrich_with_part_keywords(result: dict, main_df: pd.DataFrame, pipeline_type
     main_df.to_excel("contract_cc_1.xlsx",index=False)
     main_df.columns = [col.strip().lower() for col in main_df.columns]
  
-    # identify contract columns
     part_num_col = next((col for col in cc_parts_df.columns if "part" in col and "num" in col), None)
     keyword_col = next((col for col in cc_parts_df.columns if "part" in col and "keyword" in col), None)
-    ata_col = next((col for col in cc_parts_df.columns if "ata" in col and "code" in col), None)
-    module_col = next((col for col in cc_parts_df.columns if "minor" in col and "module" in col), None)
  
     if pipeline_type == "material":
-        pn_col = next((col for col in main_df.columns if "part" in col), None)
-        description_col = next((col for col in main_df.columns if "descr" in col), None)
+        pn_col = next((col for col in main_df.columns if "material" in col), None)
+        description_col = next((col for col in main_df.columns if "description" in col), None)
 
     elif pipeline_type == "repair":
         pn_col = next((col for col in main_df.columns if "inspected" in col and "part no" in col), None)
         description_col = next((col for col in main_df.columns if "csn description" in col and "description" in col), None)
 
     else:
-        pn_col = next((col for col in main_df.columns if "part" in col), None)
-        description_col = next((col for col in main_df.columns if "descr" in col), None)
+        pn_col = next((col for col in main_df.columns if "material" in col), None)
+        description_col = next((col for col in main_df.columns if "description" in col), None)
 
     if not all([part_num_col, keyword_col, pn_col, description_col]):
         raise ValueError("Required columns not found for keyword enrichment.")
  
-    # Merge (include optional ATA and module if available)
-    merge_cols = [part_num_col, keyword_col]
-    if ata_col:
-        merge_cols.append(ata_col)
-    if module_col:
-        merge_cols.append(module_col)
-
+    # Merge
     enriched_df = main_df.merge(
-        cc_parts_df[merge_cols],
+        cc_parts_df[[part_num_col, keyword_col]],
         left_on=pn_col,
         right_on=part_num_col,
         how='left'
     )
-    keyword_col2 = next((col for col in enriched_df.columns if "part" in col and "keyword" in col), None)
-    enriched_df[keyword_col] = enriched_df[keyword_col2]
-    # enriched_df.to_excel("ENRICHED_WITH_PART_KEYWORD_TEST.xlsx", index = False)
  
     # Step 4: Create 'GENPACT_PART_KEYWORDS' column
     enriched_df["genpact_part_keywords"] = enriched_df[keyword_col]
     enriched_df["genpact_part_keywords"] = enriched_df["genpact_part_keywords"].fillna(enriched_df[description_col])
-
-    # copy ata/module fields to standard names if they exist
-    ata_col2 = next((col for col in enriched_df.columns if "ata" in col and "code" in col), None)
-    module_col2 = next((col for col in enriched_df.columns if "minor" in col and "module" in col), None)
-    if ata_col:
-        enriched_df["ata_code"] = enriched_df[ata_col2]
-    if module_col:
-        enriched_df["minor_module"] = enriched_df[module_col2]
-
-    # if ATA code begins with 72 and module is still missing, mark as 72-00
-    if "ata_code" in enriched_df.columns:
-        mask = (
-            enriched_df["ata_code"].astype(str).str.startswith("72") &
-            enriched_df.get("minor_module").isna()
-        )
-        enriched_df.loc[mask, "minor_module"] = "72-00"
  
     # print(f"[INFO] ✅ Genpact Part Keywords Enrichment completed for {pipeline_type}.")
-    enriched_df.drop_duplicates(inplace=True)
     return enriched_df
-
-
 
 # EIPC data refinement
 def load_cleaned_eipc_dataframe(file_path: str, threshold: float = 0.5) -> pd.DataFrame:
@@ -2099,80 +1465,7 @@ def load_cleaned_eipc_dataframe(file_path: str, threshold: float = 0.5) -> pd.Da
     # Step 3: Re-read using detected header
     df = read_excel_from_s3(file_path, header=header_row_idx)
     return df
-def enrich_with_ata(result: dict, eipc_df: pd.DataFrame, main_df: pd.DataFrame, pipeline_type: str) -> pd.DataFrame:
-    eipc_df.columns = [col.strip().lower() for col in eipc_df.columns]
-    main_df = main_df.copy()
-    main_df.columns = [col.strip().lower() for col in main_df.columns]
-    
-    # Step 1: Detect required columns
-    figure_col = next((col for col in eipc_df.columns if "figure" in col), None)
-    part_num_col = next((col for col in eipc_df.columns if "part" in col and "number" in col), None)
-    
-    if not all([figure_col, part_num_col]):
-        raise ValueError("[ERROR] ❌ Required columns not found in EIPC data.")
- 
-    if pipeline_type in ["material", "vendor"]:
-        mtl_part_nbr = next((col for col in main_df.columns if "part" in col), None)
-        ata_code = next((col for col in main_df.columns if "ata_code_x" in col), None)
-        module_col = next((col for col in main_df.columns if "minor_module_x" in col), None)
-        acc_qec_col = next((col for col in main_df.columns if "acc_qec" in col), None)
-        comp_code = next((col for col in main_df.columns if "cmpnt_code" in col), None)
-        
-    if not all([mtl_part_nbr, ata_code, module_col, acc_qec_col, comp_code]):
-        raise ValueError("[ERROR] ❌ Required columns not found in main_df")
-   
-    # We convert to string and uppercase to ensure comparison works
-    main_df[comp_code] = main_df[comp_code].astype(str).str.upper().str.strip()
 
-    exclude_range_mask = (main_df[comp_code] >= '21X') & (main_df[comp_code] <= '63X')
-    exclude_bfx_mask = main_df[comp_code] == 'BFX'
-
-    filtered_df = main_df[~(exclude_range_mask | exclude_bfx_mask)].copy()
-    
-    
-    print(f"Filterde")
-
-    # 2. Further filter where (ata_code, acc_qec_col, module_col) are all empty/NaN/UNK
-    def is_empty(col):
-        return col.isna() | (col.astype(str).str.strip().str.upper().isin(['', 'NAN', 'UNK']))
-
-    empty_mask = is_empty(filtered_df[ata_code]) & \
-                is_empty(filtered_df[acc_qec_col]) & \
-                is_empty(filtered_df[module_col])
-
-    target_df = filtered_df[empty_mask].copy()
-
-    # 3. Analyze EIPC_df for unique figures per part number
-    # Create a mapping of part_number -> list of unique figures
-    eipc_mapping = eipc_df.groupby(part_num_col)[figure_col].unique()
-
-    def process_eipc(row):
-        part_val = row[mtl_part_nbr]
-        
-        # Check if part exists in EIPC data
-        if part_val not in eipc_mapping:
-            return "ACC/QEC", np.nan
-        
-        unique_figs = eipc_mapping[part_val]
-        
-        # If more than one unique figure present
-        if len(unique_figs) > 1:
-            return "ACC/QEC", np.nan
-        
-        # If exactly one present
-        return np.nan, unique_figs[0]
-
-    # Apply the logic
-    if not target_df.empty:
-        results = target_df.apply(process_eipc, axis=1)
-        target_df['eipc_flg'] = [r[0] for r in results]
-        target_df[figure_col] = [r[1] for r in results]
-
-    # 4. Merge back to main_df (Optional: depends if you want to update the original)
-    main_df = main_df.combine_first(target_df)
-
- 
- 
 
 def enrich_with_ata_long(result: dict, eipc_df: pd.DataFrame, main_df: pd.DataFrame, pipeline_type: str) -> pd.DataFrame:
     # print(f"[INFO] 🔍 Enriching ATA_LONG for {pipeline_type} pipeline...")
@@ -2186,7 +1479,7 @@ def enrich_with_ata_long(result: dict, eipc_df: pd.DataFrame, main_df: pd.DataFr
     part_num_col = next((col for col in eipc_df.columns if "part" in col and "number" in col), None)
  
     if pipeline_type in ["material", "vendor"]:
-        mat_col = next((col for col in main_df.columns if "part" in col), None)
+        mat_col = next((col for col in main_df.columns if "material" in col), None)
         ata_section_code = next((col for col in main_df.columns if "ata section code" in col), None)
         ata_chapter_col = next((col for col in main_df.columns if "ata chapter" in col), None)
         csn_col = next((col for col in main_df.columns if "component" in col and "csn" in col), None)
@@ -2242,7 +1535,7 @@ def enrich_with_ata_long(result: dict, eipc_df: pd.DataFrame, main_df: pd.DataFr
     # Step 7: Fill missing ata_long from EIPC figure_six
     merged_df["ata_long"] = merged_df["ata_long"].fillna(merged_df["figure_six"])
     merged_df["formatted_ata_long"] = ( merged_df["ata_long"].astype("string").str.replace(r"^(\d{2})(\d{2})(\d{2})$", r"\1-\2-\3", regex=True))
-    merged_df["ata_long_v1"]= merged_df["ata_long"].str[:4]
+    merged_df["ata_long_v1"]= merged_df["ata_long"].astype(str).str[:4]
     merged_df["ata_long_v1"] = merged_df["ata_long_v1"].astype(str).apply(lambda x: x.ljust(6, '0') if x.isdigit() and len(x) < 6 else x)
        
     # Step 8: Drop temp columns
@@ -2300,8 +1593,8 @@ def assign_llp_flag(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
     billing.columns = [str(c).strip().lower() for c in billing.columns]
  
     # Billing columns
-    material_col   = _pick_col(billing.columns, "part")
-    cost_cat_col   = _pick_col(billing.columns, "cc_flag")
+    material_col   = _pick_col(billing.columns, "material")
+    cost_cat_col   = _pick_col(billing.columns, "cost category")
     matl_clp_col   = _pick_col(billing.columns, "matl_clp_lookup") or _pick_col(billing.columns, "clp")
     genpact_pk_col = (
         _pick_col(billing.columns, "genpact_part_keywords")
@@ -2347,7 +1640,7 @@ def assign_llp_flag(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
     llp_pricing.columns = [str(c).strip() for c in llp_pricing.columns]
  
     # Induction year
-    _, induction_date, _, _,_,_= extract_q_year_from_timeliness(result)
+    _, induction_date, _, _,_= extract_q_year_from_timeliness(result)
     induction_year = str(induction_date.year)
  
     # Pricing columns
@@ -2428,8 +1721,8 @@ def assign_llp_flag(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
     # ------------------------------------------------------------------
     cc_upper = flagged[cost_cat_col].astype(str).str.upper()
  
-    is_new  = cc_upper.str.contains(r"\bNEW\b",  regex=True, na=False)
-    is_used = cc_upper.str.contains(r"\bUSED\b", regex=True, na=False)
+    is_new  = cc_upper.str.contains(r"\bLLP-NEW\b",  regex=True, na=False)
+    is_used = cc_upper.str.contains(r"\bLLP-USED\b", regex=True, na=False)
  
     mask_new  = is_new  & flagged["_new_adjusted_price"].notna()
     mask_used = is_used & flagged["_used_year_price"].notna()
@@ -2518,9 +1811,8 @@ def apply_llp_exclusion(llp_tagging_df: pd.DataFrame, result: dict,
     df.columns = [c.strip().lower() for c in df.columns]
  
     # ---- locate common columns ----
-    material_col   = _pick_col(df.columns, "part")
-    cost_cat_col   = _pick_col(df.columns, "cc_flag")
-    quantity_col   = _pick_col(df.columns, "quantity")
+    material_col   = _pick_col(df.columns, "material")
+    cost_cat_col   = _pick_col(df.columns, "cost", "category")
     clp_col        = _pick_col(df.columns, "matl_clp_lookup") or "matl_clp_lookup"
     ata_long_col   = _pick_col(df.columns, "ata_long")
     cost_col       = _pick_col(df.columns, "cost")  # optional
@@ -2543,7 +1835,7 @@ def apply_llp_exclusion(llp_tagging_df: pd.DataFrame, result: dict,
     df.loc[is_llp_any, remarks_col] = "Exclusion as LLP material"
  
     # ---- USED LLP mask ----
-    used_llp_cc = {"SCC-LLP-USED-LP", "SCC-LLP-USED-GE", "USD"}
+    used_llp_cc = {"SCC-LLP-USED-LP", "SCC-LLP-USED-GE"}
     mask_used_llp = is_llp_any & df[cost_cat_col].astype(str).str.upper().isin(used_llp_cc)
  
     # Default: if we never enter pro-rata path, we’ll return df
@@ -2607,11 +1899,10 @@ def apply_llp_exclusion(llp_tagging_df: pd.DataFrame, result: dict,
                 df.loc[idx_masked[has_price.values], clp_col] = chosen_used_price[has_price].values
  
         # ====== PRO-RATA (only if file exists AND we have metadata to match) ======
-        used_llp_fil_folder = r"SMBA_Wales\Billing"
+        used_llp_fil_folder = r"SMBA_Avianca_Celma\Billing"
         # target_str = esn &"_" &"AD Status"
-        target_str = esn + "_" + "LLP"
-        # sheet_substr = "LLP On Report"
-        sheet_substr = ""
+        target_str = esn + "_" + "AD Status"
+        sheet_substr = "LLP On Report"
         out_path= "AD_Status_baked.xlsx" 
         print("target_str",target_str)
         used_llp_fil_path, sheet_name = find_file_and_sheet(used_llp_fil_folder, target_str, sheet_substr)
@@ -2629,206 +1920,88 @@ def apply_llp_exclusion(llp_tagging_df: pd.DataFrame, result: dict,
 
             print("used_llp_fil_path, out_path, target_sheet :", used_llp_fil_path, out_path, sheet_substr)
 
-            llp_df = read_excel_from_s3(used_llp_fil_path)
-            esn_col = _pick_col(llp_df.columns, "engine", "no") or _pick_col(llp_df.columns, "esn")
-            # llp_df = llp_df[llp_df[esn_col] == esn]
-            # llp_df = llp_df[llp_df['In/Out'] == 'IN']
-            part_col = _pick_col(llp_df.columns, "part", "number") or _pick_col(llp_df.columns, "part")
-            llp_df = llp_df[[part_col, 'NEP-T4', 'ULA-T4']]
-
-            # Standardize keys
-            df[material_col] = df[material_col].astype(str).str.strip().str.upper()
-            llp_df[part_col] = llp_df[part_col].astype(str).str.strip().str.upper()
+            bake_formulas_and_remove_hidden_sheets(used_llp_fil_path, "AD_Status_baked.xlsx", "LLP ON Report")
             
-            # Rename LLP columns
-            llp_df = llp_df.rename(columns={
-                "NEP-T4": "Total_life_cycles",
-                "ULA-T4": "Remaining_life_cycles"
-            })
+            used_llp_lrc = extract_tlc_lcr_used_llp(out_path, esn, customer_first_word).copy()
             
-            # Build lookup maps
-            total_life_map = (
-                llp_df.drop_duplicates(subset=[part_col])
-                    .set_index(part_col)["Total_life_cycles"]
-            )
-            
-            remaining_life_map = (
-                llp_df.drop_duplicates(subset=[part_col])
-                    .set_index(part_col)["Remaining_life_cycles"]
-            )
-            
-            # Populate values only for USED LLP rows
-            df.loc[mask_used_llp, "Total_life_cycles"] = (
-                df.loc[mask_used_llp, material_col].map(total_life_map)
-            )
-            
-            df.loc[mask_used_llp, "Remaining_life_cycles"] = (
-                df.loc[mask_used_llp, material_col].map(remaining_life_map)
-            )
-            df.to_excel("TEST_USED_LLP.xlsx", index = False)
-            
-            used_llp_price_df = get_dataframe_by_file_and_sheet(
-                all_dataframes=result["dataframes"],
-                file_key="contract",
-                sheet_name_substring="USED LLP Price"
-            ).copy()
-            
-            # Normalize columns
-            used_llp_price_df.columns = [c.strip().lower() for c in used_llp_price_df.columns]
-            
-            print(used_llp_price_df)
-            
-            llp_ata_col = _pick_col(used_llp_price_df.columns, "atalong") or _pick_col(used_llp_price_df.columns, "ata", "long")
-            pro_rata_col = _pick_col(used_llp_price_df.columns, "pro", "rata") or _pick_col(used_llp_price_df.columns, "pro", "rated")
-            
-            print(llp_ata_col)
-            print(pro_rata_col)
-            
-            if not llp_ata_col or not pro_rata_col:
-                raise ValueError("Could not detect ATA_LONG or Pro-Rata column in USED LLP Price sheet.")
-            
-            # Standardize ATA column
-            used_llp_price_df[llp_ata_col] = used_llp_price_df[llp_ata_col].astype(str).str.strip()
-            
-            # Keep only required columns
-            used_llp_price_df = used_llp_price_df[[llp_ata_col, pro_rata_col]].drop_duplicates()
-            
-            # Ensure df ata_long is string
-            df["ata_long"] = df["ata_long"].astype(str).str.strip()
-            
-            # Merge
-            df = df.merge(
-                used_llp_price_df,
-                left_on="ata_long",
-                right_on=llp_ata_col,
-                how="left"
-            )
-            
-            # Rename final column
-            df.rename(columns={pro_rata_col: "llp_pro_rata"}, inplace=True)
-            
-            # Apply only to USED LLP rows
-            # df.loc[~mask_used_llp, "llp_pro_rata"] = None
-            df.to_excel("APPLY_LLP_EXCLUSION_TEST.xlsx", index = False)
+            print("saving extract Ad file")
+            used_llp_lrc.to_excel("extract_ad_file.xlsx",index=False)
+            used_llp_lrc.columns = [c.strip().lower() for c in used_llp_lrc.columns]
  
-
-
-            # bake_formulas_and_remove_hidden_sheets(used_llp_fil_path, "AD_Status_baked.xlsx", "LLP ON Report")
-            
-            # used_llp_lrc = extract_tlc_lcr_used_llp(out_path, esn, customer_first_word).copy()
-            
-            # print("saving extract Ad file")
-            # used_llp_lrc.to_excel("extract_ad_file.xlsx",index=False)
-            # used_llp_lrc.columns = [c.strip().lower() for c in used_llp_lrc.columns]
+            used_llp_part_num_col = _pick_col(used_llp_lrc.columns, "part_number")
+            # If there’s truly no data (empty or no PN col), SKIP pro-rata cleanly
+            if used_llp_part_num_col and not used_llp_lrc.empty:
+                used_llp_lrc[used_llp_part_num_col] = used_llp_lrc[used_llp_part_num_col].astype(str).str.strip().str.upper()
+                used_llp_lrc = used_llp_lrc.drop_duplicates(subset=[used_llp_part_num_col], keep="first")
  
-            # used_llp_part_num_col = _pick_col(used_llp_lrc.columns, "part_number")
-            # # If there’s truly no data (empty or no PN col), SKIP pro-rata cleanly
-            # if used_llp_part_num_col and not used_llp_lrc.empty:
-            #     used_llp_lrc[used_llp_part_num_col] = used_llp_lrc[used_llp_part_num_col].astype(str).str.strip().str.upper()
-            #     used_llp_lrc = used_llp_lrc.drop_duplicates(subset=[used_llp_part_num_col], keep="first")
+                # Merge (left) – result always exists; missing columns will be NaN
+                billing_df_used_llp_df = df.merge(
+                    used_llp_lrc, left_on=material_col, right_on=used_llp_part_num_col, how="left"
+                )
  
-            #     # Merge (left) – result always exists; missing columns will be NaN
-            #     billing_df_used_llp_df = df.merge(
-            #         used_llp_lrc, left_on=material_col, right_on=used_llp_part_num_col, how="left"
-            #     )
+                # Used LLP % (by ATA-4)
+                used_llp_pct = get_dataframe_by_file_and_sheet(
+                    all_dataframes=result["dataframes"], file_key="contract", sheet_name_substring="used llp price"
+                )
+                used_llp_pct = find_first_data_row_in_df(used_llp_pct, "atalong").copy()
+                used_llp_pct.columns = [
+                    (f"{float(c):g}" if isinstance(c, (int, float, np.integer, np.floating)) else str(c)).replace("\xa0"," ").strip().lower()
+                    for c in used_llp_pct.columns
+                ]
  
-            #     # Used LLP % (by ATA-4)
-            #     used_llp_pct = get_dataframe_by_file_and_sheet(
-            #         all_dataframes=result["dataframes"], file_key="contract", sheet_name_substring="used llp price"
-            #     )
-            #     used_llp_pct = find_first_data_row_in_df(used_llp_pct, "atalong").copy()
-            #     used_llp_pct.columns = [
-            #         (f"{float(c):g}" if isinstance(c, (int, float, np.integer, np.floating)) else str(c)).replace("\xa0"," ").strip().lower()
-            #         for c in used_llp_pct.columns
-            #     ]
+                used_pct_ata_col  = _pick_col(used_llp_pct.columns, "atalong")
+                year_only         = (q_year.split("_")[-1] if "_" in q_year else q_year)[-4:]
+                used_pct_year_col = _pick_col(used_llp_pct.columns, year_only)
  
-            #     used_pct_ata_col  = _pick_col(used_llp_pct.columns, "atalong")
-            #     year_only         = (q_year.split("_")[-1] if "_" in q_year else q_year)[-4:]
-            #     used_pct_year_col = _pick_col(used_llp_pct.columns, year_only)
+                if used_pct_ata_col and used_pct_year_col and ata_long_col:
+                    tmp_pct = used_llp_pct[[used_pct_ata_col, used_pct_year_col]].copy()
+                    tmp_pct[used_pct_ata_col] = tmp_pct[used_pct_ata_col].astype(str).str.strip()
+                    tmp_pct["ata_4_digit"] = tmp_pct[used_pct_ata_col].str.replace(r"\D", "", regex=True).str[:4]
+                    tmp_pct = (tmp_pct.dropna(subset=["ata_4_digit"])
+                                     .drop_duplicates(subset=["ata_4_digit"], keep="first")
+                                     .rename(columns={used_pct_year_col: "used_llp_percent"}))
  
-            #     if used_pct_ata_col and used_pct_year_col and ata_long_col:
-            #         tmp_pct = used_llp_pct[[used_pct_ata_col, used_pct_year_col]].copy()
-            #         tmp_pct[used_pct_ata_col] = tmp_pct[used_pct_ata_col].astype(str).str.strip()
-            #         tmp_pct["ata_4_digit"] = tmp_pct[used_pct_ata_col].str.replace(r"\D", "", regex=True).str[:4]
-            #         tmp_pct = (tmp_pct.dropna(subset=["ata_4_digit"])
-            #                          .drop_duplicates(subset=["ata_4_digit"], keep="first")
-            #                          .rename(columns={used_pct_year_col: "used_llp_percent"}))
+                    billing_df_used_llp_df["ata_4_digit"] = billing_df_used_llp_df[ata_long_col].astype(str).str.replace(r"\D", "", regex=True).str[:4]
+                    billing_df_used_llp_df = billing_df_used_llp_df.merge(tmp_pct[["ata_4_digit","used_llp_percent"]], on="ata_4_digit", how="left")
  
-            #         billing_df_used_llp_df["ata_4_digit"] = billing_df_used_llp_df[ata_long_col].astype(str).str.replace(r"\D", "", regex=True).str[:4]
-            #         billing_df_used_llp_df = billing_df_used_llp_df.merge(tmp_pct[["ata_4_digit","used_llp_percent"]], on="ata_4_digit", how="left")
+                    # ---- SAFE column extraction: fall back to zeros if missing ----
+                    def _col_or_zero(sframe: pd.DataFrame, *cands) -> pd.Series:
+                        col = _pick_col(sframe.columns, *cands)
+                        if col:
+                            return _to_num(sframe[col])
+                        return pd.Series(0, index=sframe.index, dtype="float64")
  
-            #         # ---- SAFE column extraction: fall back to zeros if missing ----
-            #         def _col_or_zero(sframe: pd.DataFrame, *cands) -> pd.Series:
-            #             col = _pick_col(sframe.columns, *cands)
-            #             if col:
-            #                 return _to_num(sframe[col])
-            #             return pd.Series(0, index=sframe.index, dtype="float64")
+                    rem  = _col_or_zero(billing_df_used_llp_df, "total_remaining_cicles", "life cicles remaining",
+                                        "life cycles remaining", "remaining cycles")
+                    life = _col_or_zero(billing_df_used_llp_df, "total_life_cicles", "total life cicles",
+                                        "total life cycles", "life cycles total")
+                    pct  = _col_or_zero(billing_df_used_llp_df, "used_llp_percent", "pro-rata %", "pro rata %", "used llp %")
  
-            #         rem  = _col_or_zero(billing_df_used_llp_df, "total_remaining_cicles", "life cicles remaining",
-            #                             "life cycles remaining", "remaining cycles")
-            #         life = _col_or_zero(billing_df_used_llp_df, "total_life_cicles", "total life cicles",
-            #                             "total life cycles", "life cycles total")
-            #         pct  = _col_or_zero(billing_df_used_llp_df, "used_llp_percent", "pro-rata %", "pro rata %", "used llp %")
+                    # pro-rata factor (avoid div-by-zero/NaN)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        factor = (rem / life).replace([np.inf, -np.inf], 0).fillna(0) * (pct.fillna(0) / 100.0)
+                    billing_df_used_llp_df["pro_rata_factor"] = factor
  
-            #         # pro-rata factor (avoid div-by-zero/NaN)
-            #         with np.errstate(divide="ignore", invalid="ignore"):
-            #             factor = (rem / life).replace([np.inf, -np.inf], 0).fillna(0) * (pct.fillna(0) / 100.0)
-            #         billing_df_used_llp_df["pro_rata_factor"] = factor
+                    # total price for SCC-LLP-USED-LP only
+                    cc_upper = billing_df_used_llp_df[cost_cat_col].astype(str).str.upper()
+                    is_used_lp = cc_upper.eq("SCC-LLP-USED-LP")
+                    billing_df_used_llp_df[clp_col] = _to_num(billing_df_used_llp_df.get(clp_col))
+                    billing_df_used_llp_df["total_price_usedllp_calc"] = (billing_df_used_llp_df["pro_rata_factor"] * billing_df_used_llp_df[clp_col]).round(2)
+                    billing_df_used_llp_df.loc[is_used_lp, "total_price"] = billing_df_used_llp_df.loc[is_used_lp, "total_price_usedllp_calc"]
  
-            #         # total price for SCC-LLP-USED-LP only
-            #         cc_upper = billing_df_used_llp_df[cost_cat_col].astype(str).str.upper()
-            #         is_used_lp = cc_upper.eq("SCC-LLP-USED-LP")
-            #         billing_df_used_llp_df[clp_col] = _to_num(billing_df_used_llp_df.get(clp_col))
-            #         billing_df_used_llp_df["total_price_usedllp_calc"] = (billing_df_used_llp_df["pro_rata_factor"] * billing_df_used_llp_df[clp_col]).round(2)
-            #         billing_df_used_llp_df.loc[is_used_lp, "total_price"] = billing_df_used_llp_df.loc[is_used_lp, "total_price_usedllp_calc"]
- 
-            #         if cost_col in df.columns:
-            #             billing_df_used_llp_df[cost_col] = _to_num(billing_df_used_llp_df[cost_col])
-            #             billing_df_used_llp_df["total_price"] = billing_df_used_llp_df["total_price"].where(
-            #                 billing_df_used_llp_df["total_price"].notna() & (billing_df_used_llp_df["total_price"] != 0),
-            #                 billing_df_used_llp_df[cost_col]
-            #             )
-            #     # else: silently skip pro-rata if percentage sheet columns not present
+                    if cost_col in df.columns:
+                        billing_df_used_llp_df[cost_col] = _to_num(billing_df_used_llp_df[cost_col])
+                        billing_df_used_llp_df["total_price"] = billing_df_used_llp_df["total_price"].where(
+                            billing_df_used_llp_df["total_price"].notna() & (billing_df_used_llp_df["total_price"] != 0),
+                            billing_df_used_llp_df[cost_col]
+                        )
+                # else: silently skip pro-rata if percentage sheet columns not present
  
     # ---- finalize safely ----
-    cc_upper = df[cost_cat_col].astype(str).str.strip().str.upper()
-    llp_flag = df[llp_flag_col].astype(str).str.strip().str.upper()
-    
-    # Ensure numeric columns
-    df[clp_col] = pd.to_numeric(df[clp_col], errors="coerce")
-    df[quantity_col] = pd.to_numeric(df[quantity_col], errors="coerce")
-    df["Remaining_life_cycles"] = pd.to_numeric(df["Remaining_life_cycles"], errors="coerce")
-    df["Total_life_cycles"] = pd.to_numeric(df["Total_life_cycles"], errors="coerce")
-    df["llp_pro_rata"] = pd.to_numeric(df["llp_pro_rata"], errors="coerce")
-    # Masks
-    mask_new_llp = (cc_upper == "NEW") & (llp_flag == "Y")
-    mask_used_llp = (cc_upper == "USD") & (llp_flag == "Y")
-    # 1️⃣ NEW LLP price
-    df["total_price_new_llp_calc"] = np.nan
-    df.loc[mask_new_llp, "total_price_new_llp_calc"] = (
-        df.loc[mask_new_llp, clp_col] * df.loc[mask_new_llp, quantity_col]
-    )
-    # 2️⃣ USED LLP price
-    df["total_price_used_llp_calc"] = np.nan
-    with np.errstate(divide="ignore", invalid="ignore"):
-        used_factor = (
-            (df["Remaining_life_cycles"] / df["Total_life_cycles"])
-            * df["llp_pro_rata"]
-        )
-    df.loc[mask_used_llp, "total_price_used_llp_calc"] = (
-        used_factor[mask_used_llp]
-        * df.loc[mask_used_llp, clp_col]
-        * df.loc[mask_used_llp, quantity_col]
-    )
-    # 3️⃣ FINAL LLP price
-    df["total_price_llp"] = df["total_price_new_llp_calc"].combine_first(
-        df["total_price_used_llp_calc"]
-    )
-    # out = billing_df_used_llp_df if billing_df_used_llp_df is not None else df
-    # out = out.drop_duplicates()
-    # out.to_excel("NEW_USED_LLP.xlsx", index=False)
-    df.to_excel("NEW_USED_LLP_CALC.xlsx", index = False)
-    return df
+    out = billing_df_used_llp_df if billing_df_used_llp_df is not None else df
+    out = out.drop_duplicates()
+    out.to_excel("NEW_USED_LLP.xlsx", index=False)
+    return out
  
     
 # Rule-2: BLADE HPT & FAN BLADE - Inclusion 
@@ -3192,7 +2365,7 @@ def generate_pattern_permutations(terms: list[str]) -> set[str]:
  
 #     return df
 
-def scrap_exclusion_calculation(df, result):
+def scrap_exclusion_calculation(df, result, pipeline):
  
  
     print("🔎 Starting Scrap Exclusion Calculation")
@@ -3205,31 +2378,76 @@ def scrap_exclusion_calculation(df, result):
         file_key="contract",
         sheet_name_substring="qpe_list"
     )
+
+    if pipeline == 'repair':
+        billing_df = get_dataframe_by_file_and_sheet(
+            all_dataframes=result["dataframes"],
+            file_key="internal",
+            sheet_name_substring="Sheet1"
+        )
  
-    billing_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key="billing",
-        sheet_name_substring="billing"
-    )
+    else:
+        billing_df = get_dataframe_by_file_and_sheet(
+            all_dataframes=result["dataframes"],
+            file_key="billing",
+            sheet_name_substring="billing"
+        )
  
     cc_part_num = get_dataframe_by_file_and_sheet(
         all_dataframes=result["dataframes"],
         file_key="contract",
         sheet_name_substring="cc part number"
     )
+    
+    cost_category_df = get_dataframe_by_file_and_sheet(
+        all_dataframes=result["dataframes"],
+        file_key="contract",
+        sheet_name_substring="cost category"
+    )
+    
+    
  
     # Normalize columns
     df.columns = [col.strip().lower() for col in df.columns]
     billing_df.columns = [col.strip().lower() for col in billing_df.columns]
     qpe_list.columns = [col.strip().lower() for col in qpe_list.columns]
     cc_part_num.columns = [col.strip().lower() for col in cc_part_num.columns]
- 
+    cost_category_df.columns = [col.strip().lower() for col in cost_category_df.columns]
+    
     print("✅ Sheets Loaded Successfully")
+    
+    
+    # -------------------------------------------------
+    # Extract Customer Furnished Material List
+    # -------------------------------------------------
+    customer_col = next(
+        (c for c in cost_category_df.columns if "customer" in c and "material" in c),
+        None
+    )
+    
+    if not customer_col:
+        raise ValueError("Customer furnished Material column not found")
+    
+    customer_priority_set = set(
+        cost_category_df[customer_col]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
+    
+    print("🔹 Customer Furnished Material Categories Loaded")
+    print("Count:", len(customer_priority_set))
+    
+ 
  
     # -------------------------------------------------
     # STEP 0 — Create Mapping (NO DUPLICATION)
     # -------------------------------------------------
-    material_col = next((c for c in billing_df.columns if "part_nbr" in c), None)
+    if pipeline == 'repair':
+        material_col = next((c for c in billing_df.columns if "inspected" in c), None)
+    else:
+        material_col = next((c for c in billing_df.columns if "material" in c), None)
     part_num_col = next((c for c in cc_part_num.columns if "part_num" in c or "part number" in c), None)
     part_keyword_col = next((c for c in cc_part_num.columns if "part_keyword" in c), None)
  
@@ -3253,13 +2471,24 @@ def scrap_exclusion_calculation(df, result):
     # -------------------------------------------------
     # STEP 1 — Total Scrap Quantity
     # -------------------------------------------------
-    billing_grouped = (
-        billing_df
-        .groupby("genpact_part_keywords", dropna=False)["quantity"]
-        .sum()
-        .reset_index()
-        .rename(columns={"quantity": "total_scrap_quantity"})
-    )
+    if pipeline == "repair":
+        quantity_col = "inspected quantity"
+        billing_grouped = (
+            billing_df
+            .groupby("genpact_part_keywords", dropna=False)[quantity_col]
+            .mean()
+            .reset_index()
+            .rename(columns={quantity_col: "total_scrap_quantity"})
+        )
+    else:
+        quantity_col = "target quantity"
+        billing_grouped = (
+            billing_df
+            .groupby("genpact_part_keywords", dropna=False)[quantity_col]
+            .sum()
+            .reset_index()
+            .rename(columns={quantity_col: "total_scrap_quantity"})
+        )
  
     df = df.merge(
         billing_grouped,
@@ -3329,17 +2558,31 @@ def scrap_exclusion_calculation(df, result):
     df["included_quantity"] = (
         df["total_scrap_quantity"] - df["excluded_quantity"]
     )
+ 
     print("🔹 Excluded & Included quantities calculated")
  
     # -------------------------------------------------
     # STEP 6 — Effective Price
     # -------------------------------------------------
-    df["effective_price"] = df["matl_clp_lookup"]
- 
-    # df.loc[
-    #     (df["effective_price"].isna()) | (df["effective_price"] == 0),
-    #     "effective_price"
-    # ] = df["cost"]
+    if 'total_price_final' in df.columns:
+        df["effective_price"] = df["total_price_final"]
+    else:
+        df["effective_price"] = df["matl_clp_lookup"]
+
+    df.to_excel("merged_df_after_scrap_calculation_TEST.xlsx", index=False)
+    
+    
+    if 'cost' in df.columns:
+        df.loc[
+            (df["effective_price"].isna()) | (df["effective_price"] == 0),
+            "effective_price"
+        ] = df["cost"]
+
+    else:
+        df.loc[
+            (df["effective_price"].isna()) | (df["effective_price"] == 0),
+            "effective_price"
+        ] = df["amount"]
  
     print("🔹 Effective price determined")
  
@@ -3348,44 +2591,73 @@ def scrap_exclusion_calculation(df, result):
     # -------------------------------------------------
     def allocate_prices(group):
  
-        group = group.sort_values("effective_price").copy()
- 
+        group = group.copy()
+    
+        # -------------------------------------------------
+        # PRIORITY LOGIC USING CUSTOMER FURNISHED LIST
+        # -------------------------------------------------
+        if 'cost category' not in group.columns:
+            group["cost category"] = "REPAIR"
+        group["priority_flag"] = (
+            group["cost category"]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+            .isin(customer_priority_set)
+        ).astype(int)
+    
+        # Sort:
+        # 1️⃣ Customer furnished first
+        # 2️⃣ Then cheapest inside
+        group = group.sort_values(
+            by=["priority_flag", "effective_price"],
+            ascending=[False, True]
+        )
+    
         remaining_excluded = group["excluded_quantity"].iloc[0]
- 
+    
         group["excluded_qty_indiv"] = 0.0
         group["included_qty_indiv"] = 0.0
         group["excluded_price_indiv"] = 0.0
         group["included_price_indiv"] = 0.0
- 
+    
         for idx, row in group.iterrows():
- 
-            row_scrap_qty = row["quantity"]
- 
+            
+            if 'target quantity' in group.columns:
+                row_scrap_qty = row["target quantity"]
+            else:
+                row_scrap_qty = row["inspected quantity"]
+    
             take_excluded = min(remaining_excluded, row_scrap_qty)
             included_qty = row_scrap_qty - take_excluded
- 
+    
             group.at[idx, "excluded_qty_indiv"] = take_excluded
             group.at[idx, "included_qty_indiv"] = included_qty
- 
+    
             group.at[idx, "excluded_price_indiv"] = take_excluded * row["effective_price"]
             group.at[idx, "included_price_indiv"] = included_qty * row["effective_price"]
+    
             remaining_excluded -= take_excluded
+    
         # Apply discount
         discount = group["discount"].max() if "discount" in group.columns else 0
- 
+    
         group["excluded_price_indiv"] *= (1 - discount)
         group["included_price_indiv"] *= (1 - discount)
- 
+    
         # Totals per part
         group["excluded_price"] = group["excluded_price_indiv"].sum()
         group["included_price"] = group["included_price_indiv"].sum()
- 
+    
+        group.drop(columns=["priority_flag"], inplace=True)
+    
         return group
  
     df = (
         df.groupby("genpact_part_keywords", group_keys=False)
           .apply(allocate_prices)
     )
+ 
     print("🔹 Allocation completed")
  
     # -------------------------------------------------
@@ -3420,7 +2692,6 @@ def apply_blade_inclusion(result: dict,
     
     inclusion_df = inclusion_df.copy()
     inclusion_df.columns = [col.strip().lower() for col in inclusion_df.columns]
-    print(inclusion_df)
     
  
     main_df = main_df.copy()
@@ -3429,7 +2700,6 @@ def apply_blade_inclusion(result: dict,
  
     pipeline_type = pipeline_type.strip().lower()
     workscope_norm = workscope.strip().lower()
-    print(workscope_norm)
  
     # -------------------------------------------------
     # 2️⃣ Define UNKNOWN remark
@@ -3448,18 +2718,17 @@ def apply_blade_inclusion(result: dict,
     # -------------------------------------------------
     workscope_col_index = None
     for idx, col in enumerate(inclusion_df.columns):
-        print(idx, col)
         if workscope_norm in col:
             workscope_col_index = idx
             break
  
     if workscope_col_index is None:
-        raise ValueError(f"Workscope {workscope} not found")
+        raise ValueError(f"Workscope '{workscope}' not found")
  
     # -------------------------------------------------
     # 4️⃣ Select Target Column
     # -------------------------------------------------
-    if pipeline_type in ["material", "vendor"]:
+    if pipeline_type in ["material"]:
         target_col = inclusion_df.columns[workscope_col_index]
     else:
         target_col = inclusion_df.columns[workscope_col_index + 1]
@@ -3580,36 +2849,35 @@ def apply_blade_inclusion(result: dict,
     merged_df.to_excel("merged_df_scrap_cal.xlsx", index=False)
     
     
-    merged_df = scrap_exclusion_calculation(merged_df,result)
+    merged_df = scrap_exclusion_calculation(merged_df,result, pipeline_type)
     
-    merged_df.to_excel("merged_df_after_scrap_calulation.xlsx", index=False)
+    # -------------------------------------------------
+    # FINAL REMARK UPDATE BASED ON SCRAP
+    # -------------------------------------------------
+    merged_df.loc[
+        merged_df["scrap_exclusion"].str.lower() == "yes",
+        "remarks"
+    ] = f"Exclusion as Scrap {pipeline_type}"
     
- 
+    merged_df.to_excel("merged_df_after_scrap_calculation.xlsx", index=False)
+    
     return merged_df
  
 # Rule-3: Missing on receipt Exclusion
-# 2026‑03‑03: switch from BR IRC Description to MTL ISS_REASON_TXT.
-# the logic will look for either column so that older data still works.
 def apply_missing_receipts_exclusion(df: pd.DataFrame) -> pd.DataFrame: 
     df = df.copy()
-    # debugging output left in place in case users still rely on it
     print("saving missing receipt")
     df.to_excel("missing_rec_1.xlsx",index=False)
     df.columns = [col.strip().lower() for col in df.columns]
 
-    # Step 1: Detect the relevant description column (MTL uses ISS_REASON_TXT,
-    # earlier versions used IRC Description in the billing request).  Prefer the
-    # MTL column when both are present.
-    iss_col = next((col for col in df.columns if "iss_reason_txt" in col.lower() or "iss reason" in col.lower()), None)
+    # Step 1: Detect the relevant column
     irc_desc_col = next((col for col in df.columns if "irc description" in col.lower()), None)
-    descr_col = iss_col or irc_desc_col
-
     remarks_col = next((col for col in df.columns if "remarks" in col), None)
 
-    if not descr_col or not remarks_col:
-        raise ValueError("Required column not found in DataFrame: need ISS_REASON_TXT/IRC Description and remarks.")
+    if not all([irc_desc_col, remarks_col]):
+        raise ValueError("Required column not found in DataFrame.")
 
-    # Step 2: Apply exclusion logic only on currently unknown rows
+    # Step 2: Apply exclusion logic
     condition_unkwn = df[remarks_col].str.strip().str.upper() == "MATL UNKNOWN"
     df_unkwn = df[condition_unkwn].copy() 
 
@@ -3620,13 +2888,12 @@ def apply_missing_receipts_exclusion(df: pd.DataFrame) -> pd.DataFrame:
     ]
 
     pattern = "|".join(variants)
-    match_condition = df_unkwn[descr_col].str.contains(pattern, case=False, na=False)
+    match_condition = df_unkwn[irc_desc_col].str.contains(pattern, case=False, na=False)
 
     df_unkwn.loc[match_condition, remarks_col] = "Exclusion as Missing on Receipt" 
     df_final = pd.concat([df[~condition_unkwn], df_unkwn], ignore_index=True)
     df_final.drop_duplicates(inplace=True)
 
-    # the calling code doesn’t use mor_excl_df, but keep it for debugging
     remarks_expected = ("Exclusion as Missing on Receipt",)
     mor_excl_df = df_final[df_final["remarks"].str.startswith(remarks_expected,na=False)].copy()
     mor_excl_df.drop_duplicates(inplace=True)    
@@ -3659,320 +2926,339 @@ def apply_pma_der_exclusion(df: pd.DataFrame) -> pd.DataFrame:
     pma_der_excl.drop_duplicates(inplace=True)    
     return df_final
 
-def apply_sb_cap(df: pd.DataFrame, pipeline_type: str):
+def apply_sb_cap(df: pd.DataFrame, pipeline_type: str, sb_remarks_col: str, price_col: str):
+    if pipeline_type == "material":
+        total_included_price_col = 'total_mtl_sb_included_value'
+    elif pipeline_type == "repair":
+        total_included_price_col = 'total_repair_sb_included_value'
+        
+        
     # 1. Create mask for target rows
-    mask = df['sb remarks'] == 'Inclusion as SB'
+    mask = df[sb_remarks_col] == 'Inclusion as SB'
     
     # 2. Calculate the total for those specific rows
-    total_sum = df.loc[mask, 'matl_clp_lookup'].sum()
+    total_sum = df.loc[mask, price_col].sum()
     
     # 3. Initialize the column with total_sum
-    df.loc[mask, 'total_included_value'] = total_sum
+    df.loc[mask, total_included_price_col] = total_sum
     
     # 4. If sum > 100k, update only the target rows
     if total_sum > 100000:
-        df.loc[mask, 'mtl sb remarks'] = "Exclusion as Inclusion as SB"
+        df.loc[mask, sb_remarks_col] = "Exclusion as Inclusion as SB"
         
     return df
 
 def apply_sb_logic(result: dict, billing_df: pd.DataFrame) -> pd.DataFrame:
-    
     print("\n===== APPLY SB LOGIC START =====")
     # --------------------------------------------------
     # Step 1: Load SB data and extract SB codes
     # --------------------------------------------------
-    sb_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key="wks",
-        sheet_name_substring="sheet1"
-    )
-    sb_df.columns = [col.strip().lower() for col in sb_df.columns]
+    sb_df1 = get_dataframe_by_file_and_sheet(result["dataframes"], "service bullet", "ZE14")
+    sb_df2 = get_dataframe_by_file_and_sheet(result["dataframes"], "SB", "ZE57")
     
+ 
+    print("ZE14 count:", len(sb_df1))
+    print("ZE57 count:", len(sb_df2))
+ 
+    sb_df2_slim = sb_df2[["SB Number", "Notification Status"]]
+ 
+    sb_df = sb_df1.merge(sb_df2_slim, on="SB Number", how="left")
+    sb_df.columns = [col.strip().lower() for col in sb_df.columns]
+    print("After ZE14 + ZE57 merge:", len(sb_df))
+ 
     # --------------------------------------------------
-    # Step 2: Load SB Contract mapping
+    # Step 2: Extract valid SB codes
+    # --------------------------------------------------
+    def extract_valid_code(sb_value):
+        if isinstance(sb_value, str) and sb_value.startswith("5B/"):
+            after_slash = sb_value.split("5B/")[1]
+            if len(after_slash) == 7:
+                return after_slash
+        return None
+ 
+    sb_df["extracted_code"] = sb_df["sb number"].apply(extract_valid_code)
+ 
+    print("Valid extracted_code count:", sb_df["extracted_code"].notna().sum())
+ 
+    sb_df = sb_df[sb_df["extracted_code"].notna()].copy()
+    print("After removing null extracted_code:", len(sb_df))
+ 
+    all_sb_codes = sb_df["extracted_code"].unique()
+    sb_codes = [
+        c for c in all_sb_codes
+        if len(str(c)) == 7 and str(c).startswith("7")
+    ]
+ 
+    print("Unique SB codes starting with 7:", len(sb_codes))
+ 
+    # --------------------------------------------------
+    # Step 3: CMP + category filtering
+    # --------------------------------------------------
+    sb_df["oem category"] = pd.to_numeric(sb_df["oem sb category"], errors="coerce")
+    sb_df["amended category"] = pd.to_numeric(sb_df["amend sb category"], errors="coerce")
+    
+    sb_filtered = sb_df[
+        (
+            (sb_df["status"].str.strip().str.upper() == "CMP") |
+            (sb_df["notification status"].str.strip().str.upper() == "CMP")
+        ) &
+        (sb_df["oem category"] >= 7) &
+        (sb_df["amended category"] <= 6)
+    ].copy()
+    # sb_filtered.to_excel("sb_filtered.xlsx", index=False)
+    print("After CMP + category filter:", len(sb_filtered))
+ 
+    # --------------------------------------------------
+    # Step 4: Load SB Contract mapping
     # --------------------------------------------------
     sb_contract_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key="contract",
-        sheet_name_substring="SB"
+        result["dataframes"], "contract", "sb"
     )
-    sb_contract_df =  sb_contract_df.dropna(how='all')
-    sb_contract_df.drop_duplicates(inplace=True)
-    sb_contract_df.columns = [col.strip().lower() for col in sb_contract_df.columns]
-    sb_contract_df.rename(columns={'category': 'sb_category'}, inplace=True)
-    sb_contract_df.to_excel("sb_contract_df.xlsx", index=False)
-    
-    # --------------------------------------------------
-    # Step 3: Merge SB with contract (SB-level)
-    # --------------------------------------------------
-    sb_filtered_sb_incl_excl = sb_df.merge(
-        sb_contract_df,
-        left_on='sb', 
-        right_on='sb',
-        how='left'
-    )
-    
-    # sb_filtered_sb_incl_excl["sb_x"] = sb_filtered_sb_incl_excl["sb"]
-    print("After SB-contract merge:", len(sb_filtered_sb_incl_excl))
-    # print("sb_x present count:", sb_filtered_sb_incl_excl["sb_x"].notna().sum())
+    sb_contract_df.columns = [str(col).strip().lower() for col in sb_contract_df.columns]
  
-    sb_filtered_sb_incl_excl.to_excel("sb_filtered_sb_incl_excl.xlsx", index=False)
+    print("Contract SB sheet count:", len(sb_contract_df))
+ 
+    sb_data_merged = sb_contract_df[
+        sb_contract_df["sb"].isin(sb_codes)
+    ].copy()
+    
+    print("Contract matched SB count:", len(sb_data_merged))
+ 
+    # --------------------------------------------------
+    # Step 5: Merge SB with contract (SB-level)
+    # --------------------------------------------------
+    sb_filtered_sb_incl_excl = sb_filtered.merge(
+        sb_data_merged[
+            ["sb", "mtl sb remarks", "category", "new part number", "sb description"]
+        ],
+        left_on="extracted_code",
+        right_on="sb",
+        how="left"
+    )
+ 
+    # IMPORTANT: create sb_x BEFORE using it
+    sb_filtered_sb_incl_excl["sb_x"] = sb_filtered_sb_incl_excl["extracted_code"]
+    print("After SB-contract merge:", len(sb_filtered_sb_incl_excl))
+    print("sb_x present count:", sb_filtered_sb_incl_excl["sb_x"].notna().sum())
+    
+    ''' Filters the data to keep only one row per part number. If a part has multiple entries 
+    across different Service Bulletins (SBs), it prioritizes the row with a status of 'CMP'.'''
+    sb_filtered_sb_incl_excl['is_cmp'] = sb_filtered_sb_incl_excl['status'] == 'CMP'
+    sb_filtered_sb_incl_excl = sb_filtered_sb_incl_excl.sort_values(['new part number', 'is_cmp'], ascending=[True, False])
+    sb_filtered_sb_incl_excl = sb_filtered_sb_incl_excl.drop_duplicates(subset='new part number', keep='first').drop(columns='is_cmp')
+    
+    # sb_filtered_sb_incl_excl.to_excel("sb_filtered_sb_incl_excl.xlsx", index=False)
     
     # --------------------------------------------------
-    # Step 4: Part-level merge with billing
-    # --------------------------------------------------    
-    sb_filtered_sb_incl_excl_pn_pk = pd.merge(
-        billing_df, 
-        sb_filtered_sb_incl_excl[['new part number', 'sb', 'sb_category', 'sb remarks', 'mtl sb remarks']], 
-        left_on='part_nbr', 
-        right_on='new part number', 
-        how='left'
+    # Step 6: Propagate sb_x back to sb_filtered
+    # --------------------------------------------------
+    sb_filtered = sb_filtered.merge(
+        sb_filtered_sb_incl_excl[["extracted_code", "sb_x"]],
+        on="extracted_code",
+        how="left"
+    )
+    sb_filtered.to_excel("sb_filtered after sb_x propagation.xlsx", index=False)
+    print("sb_filtered after sb_x propagation:", len(sb_filtered))
+    print("sb_filtered sb_x non-null:", sb_filtered["sb_x"].notna().sum())
+ 
+    # --------------------------------------------------
+    # Step 7: Part-level merge with billing
+    # --------------------------------------------------
+    sb_filtered_sb_incl_excl_pn_pk = billing_df.merge(
+        sb_filtered_sb_incl_excl,
+        left_on="material",
+        right_on="new part number",
+        how="left"
     )
     sb_filtered_sb_incl_excl_pn_pk.to_excel("After billing merge.xlsx", index=False)
     print("After billing merge:", len(sb_filtered_sb_incl_excl_pn_pk))
-    
+ 
     # --------------------------------------------------
-    # Step 5: Default remarks
+    # Step 8: Default remarks
     # --------------------------------------------------
     sb_filtered_sb_incl_excl_pn_pk.loc[
         sb_filtered_sb_incl_excl_pn_pk["mtl sb remarks"].isna(),
         "mtl sb remarks"
     ] = "Exclusion as no matching SB"
-    
+ 
     # --------------------------------------------------
-    # Step 6: Final SB-applied rows
+    # Step 9: Final SB-applied rows
     # --------------------------------------------------
     apply_sb_logic_df = sb_filtered_sb_incl_excl_pn_pk[
-        sb_filtered_sb_incl_excl_pn_pk["sb"].notna()
+        sb_filtered_sb_incl_excl_pn_pk["sb_x"].notna()
     ].copy()
+ 
     print("Rows with SB applied:", len(apply_sb_logic_df))
-    
+ 
     # --------------------------------------------------
-    # Step 7: Category exclusion
+    # Step 10: Category exclusion
     # --------------------------------------------------
     apply_sb_logic_df = apply_sb_logic_df[
-        apply_sb_logic_df["sb_category"] != 9
+        apply_sb_logic_df["category"] != 9
     ].copy()
  
     print("After category != 9 filter:", len(apply_sb_logic_df))
     
     # --------------------------------------------------
-    # Step 8: Apply SB Cap
-    # -------------------------------------------------- 
-    # apply_sb_logic_df = apply_sb_cap(apply_sb_logic_df, pipeline_type = "material")
-    
+    # Step 11: Apply Cap
+    # --------------------------------------------------
+    # apply_sb_logic_df = apply_sb_cap(apply_sb_logic_df, pipeline_type='material')
+    # apply_sb_logic_df = apply_sb_cap(df= sb_filtered_sb_incl_excl_pn_pk, pipeline_type= "material", sb_remarks_col= "mtl sb remarks", price_col="matl_clp_lookup")
     apply_sb_logic_df.to_excel("service_bulletin_remarks.xlsx", index=False)
+    
  
     print("===== APPLY SB LOGIC END =====\n")
+    return apply_sb_logic_df, sb_filtered
+def identify_creap_and_adders(result: dict, main_df: pd.DataFrame,):
+   pass
     
-    return apply_sb_logic_df, sb_df
-
-
-def expand_workscopes(text):
-    if not isinstance(text, str) or not text.strip():
-        return ""
-    
-    # 1. Split by comma and clean whitespace
-    parts = [p.strip() for p in text.split(',')]
-    
-    expanded = []
-    current_workscope = ""
-    
-    # 2. Process backwards to fill the "missing" scopes
-    for part in reversed(parts):
-        words = part.split()
-        
-        if len(words) > 1:
-            # If the part already has a scope (e.g., "56X Min")
-            current_workscope = words[-1]
-            expanded.append(part)
-        else:
-            # If it's just a module (e.g., "23X"), attach the last seen scope
-            if current_workscope:
-                expanded.append(f"{words[0]} {current_workscope}")
-            else:
-                expanded.append(words[0]) # No scope found yet
-                
-    # 3. Reverse back to original order and join
-    return ", ".join(reversed(expanded))
-
 def apply_workscope_inclusion_exclusion(
     result: dict,
     main_df: pd.DataFrame,
-    workscope: str,
     pipeline_type: str, #material and repair and Vendor
-    remarks: str
+    remarks: str,
+    workscope : str = None
     ) -> pd.DataFrame:
-    
     """
-    Apply workscope inclusion/exclusion logic:
-      - Merge main_df with sap_df to get Customer Workscope Level
-      - Add 'covered_status' column (Covered, Not Covered, No WSPG match)
+        Apply workscope inclusion/exclusion logic:
+        - Merge main_df with sap_df to get Customer Workscope Level
+        - Create ata4 for filtering
+        - Apply rules for Inclusion as 72, WKS full, Exclusion as 0
+        - Merge with WSPG for A/B coverage (for WKS=1,2)
+        - Add 'covered_status' column (Covered, Not Covered, No WSPG match)
     """
-    main_df.to_excel("main_df_inwks_inc_exc.xlsx", index=False)
-    print(f"1 - {main_df.shape}")
-    df = main_df.copy()
+    df = main_df.copy() #internal_repair_df
     df.columns = [c.strip().lower() for c in df.columns]
-    print("df cols",pipeline_type,df.columns)
-   
-    # =======================================================
-    # Load WSPG Inclusion List
-    # =======================================================
-    wspg_df = get_dataframe_by_file_and_sheet(
-            all_dataframes=result["dataframes"],
-            file_key="contract",
-            sheet_name_substring="wspg inclusion list"
-        ).copy()
-    wspg_df.columns = [c.strip().lower() for c in wspg_df.columns]
-    part_no_col = next((c for c in wspg_df.columns if "part no" in c), None)
-    wspg_inclusion_col = next((c for c in wspg_df.columns if "wspg inclusion" in c), None)
-    # This removes leading/trailing whitespace and replaces multiple spaces with just one
-    wspg_df[wspg_inclusion_col] = wspg_df[wspg_inclusion_col].str.lower().str.split().str.join(' ')
-    
-    
-    if not all([part_no_col, wspg_inclusion_col]):
-        raise ValueError("Required column  not found in 'WSPG Inclusion List' DataFrame.")
-    
-    def fill_suffixes_from_right(text):
-        # Split into a list and clean spaces
-        parts = [p.strip() for p in text.split(',')]
-        
-        # Iterate from right to left, starting from the second-to-last item
-        for i in range(len(parts) - 2, -1, -1):
-            # Check if the current part is 'plain' (doesn't end with Min or Perf)
-            if not parts[i].endswith(('Min', 'Perf')):
-                # Look at the neighbor to the RIGHT
-                right_neighbor = parts[i+1]
-                
-                if "Perf" in right_neighbor:
-                    parts[i] = f"{parts[i]} Perf"
-                else:
-                    # Default to Min if right neighbor is Min or also plain
-                    parts[i] = f"{parts[i]} Min"
-                    
-        return ", ".join(parts)
-
-    # Testing the logic:
-    # 1. "21X, 56X Min, 21X Perf" -> "21X Min, 56X Min, 21X Perf" (21X looks at 56X Min)
-    # 2. "23X, 55X, 56X Min"     -> "23X Min, 55X Min, 56X Min"
-    # 3. "56X Min, 21X Perf"     -> "56X Min, 21X Perf" (No change needed)
-
-
-    wspg_df[wspg_inclusion_col] = wspg_df[wspg_inclusion_col].apply(fill_suffixes_from_right)
-    wspg_df.to_excel("wspg_l=inclusion_list.xlsx", index=False)
-
-    # =======================================================
-    # Load WORKSCOPE Level
-    # =======================================================
-    wks_level_df = get_dataframe_by_file_and_sheet(
-            all_dataframes=result["dataframes"],
-            file_key="contract",
-            sheet_name_substring="workscope level"
-    ).copy()
-    
-    wks_level_df.columns = [c.strip().lower() for c in wks_level_df.columns]
-    
-    ws_idefnition_col = next((c for c in wks_level_df.columns if "wokscope defnitions" in c), None)
-    workscope_col = next((c for c in wks_level_df.columns if workscope.lower() in c), None)
     workscope = workscope.lower()
     
-    if not all([ws_idefnition_col, workscope_col]):
-        raise ValueError("Required column not found in 'Workscope Level' DataFrame.")
+    # ---------- Load WSPG ----------
+    wspg = get_dataframe_by_file_and_sheet(
+            all_dataframes=result["dataframes"],
+            file_key="contract",
+            sheet_name_substring="wspg incl excl"
+        ).copy()
     
+    # ---------- Load SAP ----------
+    sap_df = get_dataframe_by_file_and_sheet(
+            all_dataframes=result["dataframes"],
+            file_key="sap",
+            sheet_name_substring="ze14"
+    ).copy()
+    
+    # ==========================================================
+    # ---------- Load Workscope Level Contract Summary----------
+    # ==========================================================
+    wks_level_df = get_dataframe_by_file_and_sheet(
+            all_dataframes=result["dataframes"], 
+            file_key="contract", 
+            sheet_name_substring="workscope level"
+        )
+    wks_level_df.columns = [str(c).strip().lower() for c in wks_level_df.columns]
     wks_level_df = wks_level_df[["wokscope defnitions", workscope]]
-
-    # 1. Clean the Workscope Level DataFrame
-    # Convert empty strings to NaN, then drop rows where the workscope value is missing
-    wks_level_df = wks_level_df.replace('', np.nan).dropna(subset=[workscope])
-
-    # 2. Extract the module code (e.g., '22X' from '72-22X Bearing Support')
-    # This regex looks for digits followed by a hyphen, then captures 
-    # everything until the first space.
-    wks_level_df['cs_module'] = wks_level_df[ws_idefnition_col].str.extract(r'\d{2}-(.*?)\s')
-
-    # 3. Clean and convert the workscope column to integers
-    wks_level_df[workscope] = pd.to_numeric(wks_level_df[workscope], errors='coerce')
     
-    # Drop rows where extraction failed or workscope isn't a number
-    wks_level_df = wks_level_df.dropna(subset=[workscope, 'cs_module'])
+    # Convert empty strings to NaN, then drop all NaNs in that column
+    wks_level_df = wks_level_df.replace('', np.nan).dropna(subset=[workscope])
+    # Extracts 2 digits, a hyphen, and 2 digits from the start of the string
+    wks_level_df['workscope_ata'] = wks_level_df['wokscope defnitions'].str.extract(r'^(\d{2})-(\d{2})').fillna('').add_prefix('').sum(axis=1)
+    
+    # Clean workscope
+    wks_level_df[workscope] = pd.to_numeric(wks_level_df[workscope], errors='coerce')
+    wks_level_df = wks_level_df.dropna(subset=[workscope])
     wks_level_df[workscope] = wks_level_df[workscope].astype(int)
 
-    # 4. Select only the necessary columns for the final output
-    wks_level_df = wks_level_df[['cs_module', workscope]]
-    
-    wks_level_df.to_excel("wks_levl_df.xlsx", index=False)
-   
-    # =======================================================
-    # Load SVR
-    # =======================================================
-    svr_df = get_dataframe_by_file_and_sheet(
-            all_dataframes=result["dataframes"],
-            file_key="svr",
-            sheet_name_substring="Sheet1"
-    ).copy()
-    svr_df = svr_df.drop_duplicates()
-    
-    svr_df.columns = svr_df.columns.astype(str).str.strip().str.lower()
-    to_keep = ["module", "initial workscope", "final workscope"]
-    svr_df = svr_df[to_keep].dropna(how='all')
-    
-    # 1. Clean the SVR columns to extract only numbers before merging
-    # This converts "Level 1" -> "1", "Level 3" -> "3", etc.
-    for col in ["initial workscope", "final workscope"]:
-        svr_df[col] = svr_df[col].astype(str).str.extract(r'(\d+)')
+    # Clean 'workscope_ata'
+    wks_level_df['workscope_ata'] = pd.to_numeric(wks_level_df['workscope_ata'], errors='coerce')
+    wks_level_df = wks_level_df.dropna(subset=['workscope_ata'])
+    wks_level_df['workscope_ata'] = wks_level_df['workscope_ata'].astype(int)
 
-    #    svr_df.to_excel("svr_df.xlsx", index=False)
-   
-    # ================================================================================
-    # Merge with Workscope Level df to get Module Level Workscope (Initial Workscope)
-    # ================================================================================
+    #    print(f"wks_level_df : {wks_level_df.shape} === {wks_level_df}")
+        
+        
+    # --- Step 1: Normalize SAP ---
+    sap_df.columns = [c.strip().lower() for c in sap_df.columns]
+    sap_ata_col = next((c for c in sap_df.columns if "ata task reference" in c), None)
+    sap_wks_col = next((c for c in sap_df.columns if "customer workscope level" in c), None)
     
-    main_df = main_df.merge(
-        wks_level_df[['cs_module', workscope]].rename(columns={workscope: 'initial workscope'}), 
-        left_on='module',
-        right_on='cs_module',
-        how='left'
+    sap_df["ata_long"] = sap_df[sap_ata_col].fillna("").astype(str).str.extract(r"5B[_\- ]?(\d{6})", expand=False)
+    sap_df = sap_df[["ata_long", sap_wks_col]].dropna().drop_duplicates()
+    
+    # --- Step 2: Normalize main_df ATA ---
+    ata_chap_col = next((c for c in df.columns if "ata chapter" in c), None)
+    ata_sec_col  = next((c for c in df.columns if "ata section" in c), None)
+    csn_col      = next((c for c in df.columns if "component" in c and "csn" in c), None)
+    def extract_ata(row):
+        if ata_chap_col and pd.notna(row.get(ata_chap_col)):
+            return re.sub(r"[^0-9]", "", str(row[ata_chap_col])).ljust(6, "0")[:6]
+        elif ata_sec_col and pd.notna(row.get(ata_sec_col)):
+            return re.sub(r"[^0-9]", "", str(row[ata_sec_col])).ljust(6, "0")[:6]
+        elif csn_col and pd.notna(row.get(csn_col)):
+            match = re.search(r"07[_\- ]?(\d{6})", str(row[csn_col]))
+            if match:
+                return match.group(1)
+        return None
+    
+    # df["ata_long"] = df.apply(extract_ata, axis=1)
+    
+    # --- Step 3: Merge with SAP to get WKS level ---
+    df = df.merge(sap_df.rename(columns={"ata_long": "_atalong6"}), left_on="ata_long_v1", right_on="_atalong6", how="left")
+    df = df.rename(columns={sap_wks_col: "Customer_Workscope_Level"})
+    
+    # --- Step 4: Create ata4 ---
+    #df["ata4"] = df["ata_long"].astype(str).str[:4]
+    
+    # --- Step 5: Normalize WSPG ---
+    wspg.columns = [c.strip().lower() for c in wspg.columns]
+    #    print("wspg.columns :", wspg.columns)
+    
+    wspg_ata_col = next((c for c in wspg.columns if "atalong" in c), None)
+    wspg_a_col = "a"
+    wspg_b_col = "b"
+    
+    wspg["atalong6"] = wspg[wspg_ata_col].astype(str).str.extract(r"(\d{6})", expand=False)
+    wspg = wspg[["atalong6", wspg_a_col, wspg_b_col]].dropna(subset=["atalong6"])
+    
+    # --- Step 6: Merge WSPG ---
+    #    df.to_excel("df.xlsx", index=False)
+    #    wspg.to_excel("wspg.xlsx", index=False)
+    
+    df["ata4"] = df["ata_long"].astype(str).str.extract(r"(\d{4})", expand=False)
+    wspg["ata4"] = wspg["atalong6"].astype(str).str.extract(r"(\d{4})", expand=False)
+    
+    df = df.merge(wspg, left_on="ata_long", right_on="atalong6", how="left")
+    df.drop_duplicates(inplace=True)
+    
+    df.to_excel("merged_df_wspg.xlsx", index=False)
+    
+    df["wks_num"] = pd.to_numeric(
+        df["Customer_Workscope_Level"],
+        errors="coerce"
     )
     
-    # =====================================================================
-    # Merge with SVR df to get the Final workscope for Creep Identification
-    # =====================================================================
-    main_df = main_df.merge(
-        svr_df[["module", "final workscope"]].rename(columns={"module": "svr_module"}), 
-        left_on='module', 
-        right_on='svr_module', 
+    df["ata4"] = df["ata4_x"].astype("Int64")
+    
+    # ==========================================================
+    # Merge the main df with the lookup table on the ATA column
+    # ==========================================================
+    df = df.merge(
+        wks_level_df[['workscope_ata', workscope]].rename(columns={workscope: 'cs_wks_level'}), 
+        left_on='ata4',
+        right_on='workscope_ata',
         how='left'
-    )
-    
-    # ===============================================================
-    # Merge with WSPG Inclusion List df to get WSPG Inclusion Values
-    # ===============================================================
-    main_df = main_df.merge(wspg_df[[part_no_col, wspg_inclusion_col]],
-        left_on='part_nbr', 
-        right_on=part_no_col, 
-        how='left'
-    )
-    
-    main_df["ata4"] = main_df["ata_long"].astype(str).str.extract(r"(\d{4})", expand=False)
-    
+        )
     
     # --- Step 7: Initialize covered_status ---
-    main_df["covered_status"] = "No WSPG match"
+    df["covered_status"] = "No WSPG match"
     
-    main_df["ata4"] = main_df["ata4"].astype("Int64")
-    
-
     # --- Step 8: Apply Rules, but only if remarks == "MATL UNKNOWN" ---
     if pipeline_type == "material":
-        target_mask = main_df["remarks"].astype(str).str.upper().eq("MATL UNKNOWN")
+        target_mask = df["remarks"].astype(str).str.upper().eq("MATL UNKNOWN")
     elif pipeline_type == "vendor":
-        target_mask = main_df["remarks"].astype(str).str.upper().eq("VEND UNKNOWN")
+        target_mask = df["remarks"].astype(str).str.upper().eq("VEND UNKNOWN")
     else:
-        target_mask = main_df["remarks"].astype(str).str.upper().eq("REPAIR UNKNOWN")
+        target_mask = df["remarks"].astype(str).str.upper().eq("REPAIR UNKNOWN")
     
-    # -- workscope 0
     
-    remarks_pp = main_df["remarks"].astype(str).str.strip().str.upper()
+    remarks_pp = df["remarks"].astype(str).str.strip().str.upper()
     
     # Common inclusions to always include
     extra_inclusions = {"INCLUSION AS FAN-BLADE", "INCLUSION AS BLADE-HPT"}
@@ -3989,128 +3275,136 @@ def apply_workscope_inclusion_exclusion(
     
     
     # Inclusion as 72
-    mask72 = target_mask & main_df["ata4"].between(7200, 7209, inclusive="both")         #7200-7209, 7210,7220,7230,7240,7250,7260 then take CSN comment-
-    main_df.loc[mask72, ["remarks", "covered_status"]] = ["Inclusion as 72", "Covered"]
+    mask72 = target_mask & df["ata4"].between(7200, 7209, inclusive="both")#7200-7209, 7210,7220,7230,7240,7250,7260 then take CSN comment-
+    df.loc[mask72, ["remarks", "covered_status"]] = ["Inclusion as 72", "Covered"]
     
-    main_df.to_excel("apply_workscope_inclusion_exclusion_V1.xlsx", index=False)
+    df.to_excel("apply_workscope_inclusion_exclusion_V1.xlsx", index=False)
     
     
     # WKS=3 → Inclusion full
     if pipeline_type == "material":
+        #    mask_full = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & (((df["Customer_Workscope_Level"] == 3) | df["final ata ws"] == 3|(df["Customer_Workscope_Level"] == "3")))      
         mask_full = (
             target_mask
-            & main_df["ata4"].between(7221, 7263, inclusive="both")
-            & (main_df["initial workscope"] == 3)
+            & df["ata4"].between(7221, 7263, inclusive="both")
+            & (df["cs_wks_level"] == 3)
         )
     elif pipeline_type == "repair":
+        #    mask_full = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & ((df["Customer_Workscope_Level"] == "3") | (df["Customer_Workscope_Level"] == 3))
         mask_full = (
             target_mask
-        & main_df["ata4"].between(7221, 7263, inclusive="both")
-        & (main_df["wks_num"] == "3")
+            & df["ata4"].between(7221, 7263, inclusive="both")
+            & (df["cs_wks_level"] == "3")
         )    
     
     elif pipeline_type == "vendor":
+        #    mask_full = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & (((df["Customer_Workscope_Level"] == 3) | df["final ata ws"] == 3))
         mask_full = (
             target_mask
-        & main_df["ata4"].between(7221, 7263, inclusive="both")
-        & (
-            (main_df["wks_num"]) == 3) | (main_df["final ata ws"] == 3)
+            & df["ata4"].between(7221, 7263, inclusive="both")
+            & (df["cs_wks_level"] == 3)
         )
         
     
-    main_df.loc[mask_full, ["remarks", "covered_status"]] = ["Inclusion as WKS is full", "Covered"]
+    df.loc[mask_full, ["remarks", "covered_status"]] = ["Inclusion as WKS is full", "Covered"]
     
-    main_df.to_excel("apply_workscope_inclusion_exclusion_V2.xlsx", index=False)
-
+    df.to_excel("apply_workscope_inclusion_exclusion_V2.xlsx", index=False)
     
-    # 1. Handle NaNs in keys first to avoid comparison errors
-    # Convert to strings and handle NaNs so they don't break .isin() or .between()
-    main_df["module_clean"] = main_df["module"].fillna("UNKNOWN_MOD")
-    # Ensure ata4 is numeric for between(), NaN becomes a value outside the range
-    main_df["ata4_clean"] = main_df["ata4"].fillna(0).astype(int)
     
-    target_mask = main_df["remarks"].astype(str).str.upper().eq("MATL UNKNOWN")
+    # WKS=0 → Exclusion
+    if pipeline_type == "material":
+        mask0 = target_mask_0 & df["ata4"].between(7221, 7263, inclusive="both") & ((df["final ata ws"] == "P110") | (df["final ata ws"] == "SP110") | (df["final ata ws"] == 0) | (df["cs_wks_level"] == 0))
+    elif pipeline_type == "repair":
+        mask0 = target_mask_0 & df["ata4"].between(7221, 7263, inclusive="both") & (df["cs_wks_level"] == 0)        
+    elif pipeline_type == "vendor":
+        mask0 = target_mask_0 & df["ata4"].between(7221, 7263, inclusive="both") & (((df["final ata ws"] == "P110") | (df["final ata ws"] == "SP110") | (df["final ata ws"] == 0)) | (df["cs_wks_level"] == 0))
     
-    # 2. Reference list for inclusion (drop NaNs from reference list)
-    inclusion_list = main_df[wspg_inclusion_col].dropna().unique()
+    df.loc[mask0, ["remarks", "covered_status"]] = ["Exclusion as WKS = 0", "Not Covered"]
+    
+    
+    # -----FOD-----
+    if pipeline_type == "material":
+        mask0 = target_mask_0 & df["ata4"].between(7221, 7263, inclusive="both") & (df["Customer_Workscope_Level"] == "FOD")
+    elif pipeline_type == "repair":
+        mask0 = target_mask_0 & df["ata4"].between(7221, 7263, inclusive="both") & (df["Customer_Workscope_Level"] == "FOD")      
+    elif pipeline_type == "vendor":
+        mask0 = target_mask_0 & df["ata4"].between(7221, 7263, inclusive="both") & (df["Customer_Workscope_Level"] == "FOD")
+    
+    df.loc[mask0, ["remarks", "covered_status"]] = ["Exclusion as FOD", "Not Covered"]
+    #df.to_excel("check_remarks.xlsx", index=False)
+    
+    a_val = df[wspg_a_col].astype(str).str.strip().str.upper()
+    b_val = df[wspg_b_col].astype(str).str.strip().str.upper()
     
     # WKS=1 → Check column A
     if pipeline_type == "material":
-        mask1 = target_mask & main_df["ata4"].between(7221, 7263, inclusive="both") & (main_df["initial workscope"] == 1)
+        mask1 = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & (df["cs_wks_level"] == 1)
     elif pipeline_type == "repair":
-        mask1 = target_mask & main_df["ata4"].between(7221, 7263, inclusive="both") & (main_df["wks_num"] == 1)      
+        mask1 = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & (df["cs_wks_level"] == 1)      
     elif pipeline_type == "vendor":
-        mask1 = target_mask & main_df["ata4"].between(7221, 7263, inclusive="both") & (main_df["wks_num"] == 1)
-        
-    # Check against the list safely
-    is_included_1 = main_df["module_clean"].isin(inclusion_list)
+        mask1 = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & (df["cs_wks_level"] == 1)
     
-    # Apply status (Only if module is NOT NaN)
-    module_not_nan = main_df["module"].notna()
+    #    df.loc[mask1 & (df[wspg_a_col].astype(str).str.strip().str.upper() == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 1", "Covered"]
+    #    df.loc[mask1 & (df[wspg_a_col].isnull()), ["remarks", "covered_status"]] = ["Exclusion as WKS = 1", "Not Covered"]
     
-    main_df.loc[mask1 & ~is_included_1 & module_not_nan, ["remarks", "covered_status"]] = ["Inclusion as WKS = 1", "Covered"]
-    main_df.loc[mask1 & is_included_1 & module_not_nan, ["remarks", "covered_status"]] = ["Exclusion as WKS = 1", "Not Covered"]
-
- 
-    # main_df.loc[mask1 & (main_df["module"] not in main_df[wspg_inclusion_col]), ["remarks", "covered_status"]] = ["Inclusion as WKS = 1", "Covered"]
-    # main_df.loc[mask1 & (main_df["module"] in main_df[wspg_inclusion_col]), ["remarks", "covered_status"]] = ["Exclusion as WKS = 1", "Not Covered"]
+    df.loc[mask1 & (a_val == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 1", "Covered"]
+    df.loc[mask1 & (a_val != "X"), ["remarks", "covered_status"]] = ["Exclusion as WKS = 1", "Not Covered"]
     
-    main_df.to_excel("apply_workscope_inclusion_exclusion_v2.1_mat.xlsx", index=False)
-    
-    
+    df.to_excel("apply_workscope_inclusion_exclusion_v2.1_mat.xlsx", index=False)
     
     # WKS=2 → Check column B
     if pipeline_type == "material":
+        #    mask2 = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & (df["Customer_Workscope_Level"] == 2)
         mask2 = (
             target_mask
-            & main_df["ata4"].between(7221, 7263, inclusive="both")
-            & (main_df["initial workscope"] == 2)
+            & df["ata4"].between(7221, 7263, inclusive="both")
+            & (df["cs_wks_level"] == 2)
         )
-        is_included_2 = main_df["module_clean"].isin(inclusion_list)
-        
-        main_df.loc[mask2 & ~is_included_2 & module_not_nan, ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
-        main_df.loc[mask2 & is_included_2 & module_not_nan, ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]
-
-
-        # main_df.loc[mask2 & (main_df["module"] not in main_df[wspg_inclusion_col]), ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
-        # main_df.loc[mask2 & (main_df["module"] in main_df[wspg_inclusion_col]), ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]
+        #    df.loc[mask2 & (df[wspg_b_col].astype(str).str.strip().str.upper() == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
+        #    df.loc[mask2 & (df[wspg_b_col].isnull()), ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]
+        df.loc[mask2 & (b_val == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
+        df.loc[mask2 & (b_val != "X"), ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]
+        df.to_excel("apply_workscope_inclusion_exclusion_v3_mat.xlsx", index=False)
     
-        main_df.to_excel("apply_workscope_inclusion_exclusion_v3_mat.xlsx", index=False)
-    
-        # main_df.to_excel("apply_workscope_inclusion_exclusion_V2.xlsx", index=False)
+            # df.to_excel("apply_workscope_inclusion_exclusion_V2.xlsx", index=False)
     
     elif pipeline_type == "repair":
-        #    mask2 = target_mask & main_df["ata4"].between(7221, 7263, inclusive="both") & ((main_df["Customer_Workscope_Level"] == "2") | (main_df["Customer_Workscope_Level"] == 2))
+        #    mask2 = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & ((df["Customer_Workscope_Level"] == "2") | (df["Customer_Workscope_Level"] == 2))
         mask2 = (
             target_mask
-        & main_df["ata4"].between(7221, 7263, inclusive="both")
-        & (main_df["wks_num"] == 2)
+            & df["ata4"].between(7221, 7263, inclusive="both")
+            & (df["cs_wks_level"] == 2)
         )
-        main_df.to_excel("rep_apply_workscope_inclusion_exclusion.xlsx", index=False)
+        #    df.loc[mask2 & (df[wspg_b_col].astype(str).str.strip().str.upper() == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
+        #    df.loc[mask2 & (df[wspg_b_col].isnull()), ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]
+        df.loc[mask2 & (b_val == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
+        df.loc[mask2 & (b_val != "X"), ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]  
+        df.to_excel("rep_apply_workscope_inclusion_exclusion.xlsx", index=False)
     
     else:
-        #    mask2 = target_mask & main_df["ata4"].between(7221, 7263, inclusive="both") & (main_df["Customer_Workscope_Level"] == 2 )|((main_df["Customer_Workscope_Level"] == "2"))
+        #    mask2 = target_mask & df["ata4"].between(7221, 7263, inclusive="both") & (df["Customer_Workscope_Level"] == 2 )|((df["Customer_Workscope_Level"] == "2"))
         mask2 = (
             target_mask
-        & main_df["ata4"].between(7221, 7263, inclusive="both")
-        & (main_df["wks_num"]== 2)
+            & df["ata4"].between(7221, 7263, inclusive="both")
+            & (df["cs_wks_level"]== 2)
         )
-       
+        #    df.loc[mask2 & (df[wspg_b_col].astype(str).str.strip().str.upper() == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
+        #    df.loc[mask2 & (df[wspg_b_col].isna()), ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]
         
+        df.loc[mask2 & (b_val == "X"), ["remarks", "covered_status"]] = ["Inclusion as WKS = 2", "Covered"]
+        df.loc[mask2 & (b_val != "X"), ["remarks", "covered_status"]] = ["Exclusion as WKS = 2", "Not Covered"]
+    
+    # ==============================================
     # Identifying the Adder Creap
-    if pipeline_type == "material":
-        adder_mask_2 = target_mask & main_df["ata4"].between(7261, 7263, inclusive="both") & (main_df['initial workscope'] == 1) & (main_df["final workscope"] == 2)
-        main_df.loc[adder_mask_2, ['remarks']] = ['Creap 1 to 2']
-        adder_mask_3 = target_mask & main_df["ata4"].between(7261, 7263, inclusive="both") & (main_df['initial workscope'] == 1) & (main_df["final workscope"] == 3)
-        main_df.loc[adder_mask_3, ['remarks']] = ['Creap 1 to 3']
-        
-        
-    # Cleanup temporary columns
-    main_df.drop(columns=["module_clean", "ata4_clean"], inplace=True)
+    # ==============================================
+    adder_mask_2 = target_mask & df["ata4"].between(7261, 7263, inclusive="both") & (df['cs_wks_level'] == 1) & (df["wks_num"] == 2)
+    df.loc[adder_mask_2, ['remarks']] = ['Creap 1 to 2']
+    adder_mask_3 = target_mask & df["ata4"].between(7261, 7263, inclusive="both") & (df['cs_wks_level'] == 1) & (df["wks_num"] == 3)
+    df.loc[adder_mask_3, ['remarks']] = ['Creap 1 to 3']
 
-    main_df.to_excel("apply_workscope_inclusion_exclusion_v4_mat.xlsx", index=False)
-    return main_df
-
+    df.to_excel("apply_workscope_inclusion_exclusion_v4_mat.xlsx", index=False)
+    
+    return df
  
 # Repair Inclusion and Exclusion --- - -- - - - - -- - - - -- - #
 MONTH_MAP = {
@@ -4191,6 +3485,8 @@ def get_latest_crd_file(master_folder: str, induction_date: datetime) -> str:
                 continue
             if "catalog" not in lname:
                 continue
+            if "comp" not in lname:
+                continue
             if str(year) not in lname:
                 continue
  
@@ -4208,7 +3504,7 @@ def get_latest_crd_file(master_folder: str, induction_date: datetime) -> str:
  
             # accept if month found and >= induction_month
             # if month_num >= induction_month:
-            if month_num > 0:
+            if month_num >= 0:
                 candidates.append((month_num, fname))
         return candidates
  
@@ -4272,7 +3568,7 @@ def read_crd_any_format(latest_crd_path: str, header_row: int = 0) -> pd.DataFra
  
     base_no_ext, _ = os.path.splitext(latest_crd_path)
     xlsx_key = base_no_ext + ".xlsx"
- 
+    print(f"xlsx_key: {xlsx_key}")
     try:
         print("[INFO] Trying .xlsx:", xlsx_key)
         xlsx_bytes = read_excel_from_s3(xlsx_key, return_bytes=True)
@@ -4293,15 +3589,43 @@ def read_crd_any_format(latest_crd_path: str, header_row: int = 0) -> pd.DataFra
             f"Failed to read CRD from S3 ({latest_crd_path}). Error: {e}"
         )
         
-def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str) -> pd.DataFrame:
+def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str, workscope: str) -> pd.DataFrame:
     # --- normalize ---
     df = main_df.copy()
     df.to_excel("qec_df_first.xlsx",index=False)
     df.columns = [str(c).strip().lower() for c in df.columns]
  
     ata_col = next((c for c in df.columns if "ata_long" in c), None)
+    ata_chapter_col = next((c for c in df.columns if "ata chapter" in c), None)
+    ata_section_col = next((c for c in df.columns if "ata section code" in c), None)
+    csn_col = next((c for c in df.columns if "component" in c and "csn" in c), None) or "csn"
+
     mat_col = next((c for c in df.columns if "material" in c or "inspected" in c), None)
-    keyword_col = next((c for c in df.columns if "genpact_part_keyword" in c or "csn description" in c or "description" in c), None)
+    keyword_col = next((c for c in df.columns if "genpact_part_keyword" in c), None)
+    
+    description_org = next((c for c in df.columns if "csn description" in c or "description" in c), None)
+   
+   
+    cc_parts_df = get_dataframe_by_file_and_sheet(
+        all_dataframes=result["dataframes"],
+        file_key="contract",
+        sheet_name_substring="cc part number"
+    )
+   
+    part_num_col_cc = next((col for col in cc_parts_df.columns if "part" in col and "num" in col), None)
+    keyword_col_cc = next((col for col in cc_parts_df.columns if "part" in col and "keyword" in col), None)
+   
+    # Normalize
+    cc_parts_df[part_num_col_cc] = cc_parts_df[part_num_col_cc].astype(str).str.strip().str.upper()
+    cc_parts_df[keyword_col_cc] = cc_parts_df[keyword_col_cc].astype(str).str.strip().str.upper()
+   
+   
+    # ✅ Create PN → Keyword mapping
+    cc_parts_map = dict(zip(
+        cc_parts_df[part_num_col_cc],
+        cc_parts_df[keyword_col_cc]
+    ))
+
     remarks_col = "remarks"
     if not all([ata_col, mat_col, keyword_col]):
         raise ValueError("❌ Required columns missing for ATA logic.")
@@ -4310,7 +3634,43 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
         df[remarks_col] = ""
  
     # helper numeric ATA
-    df["ata_numeric"] = df[ata_col].astype(str).str.extract(r"(\d{2,4})")[0].astype(float)
+    # df["ata_numeric"] = df[ata_col].astype(str).str.extract(r"(\d{2,4})")[0].astype(float)
+    chapter_clean = (df[ata_chapter_col].astype(str).str.replace("-", "", regex=False).str.strip())
+    
+    ata_from_chapter = chapter_clean.str[:4]
+    
+    # ---- Fallback from ATA SECTION ----
+    if(ata_section_col):
+        section_clean = (df[ata_section_col].astype(str).str.replace("-", "", regex=False).str.strip())
+        ata_from_section = section_clean.str[:4]
+    
+    # combine chapter + fallback
+    if ata_section_col:
+        ata_combined = ata_from_chapter.where(
+            ata_from_chapter.notna() & ata_from_chapter.str.isnumeric(),
+            ata_from_section
+        )
+
+    else:
+        ata_combined = ata_from_chapter
+    
+    df["ata_numeric"] = ata_combined.astype(str)
+    
+    # ---- Detect special ATA range ----
+    ata_first4 = pd.to_numeric(df["ata_numeric"].str[:4], errors="coerce")
+    mask_special = (
+        ((ata_first4 >= 7200) & (ata_first4 <= 7209)) |
+        ata_first4.isin([7210, 7220, 7230, 7240, 7250, 7260])
+    )
+
+    df["ata_numeric"] = pd.to_numeric(df["ata_numeric"], errors="coerce")
+    
+    # ---- Extract ATA from CSN ----
+    csn_extract = (df[csn_col].astype(str).str.split("_").str[1].str[:4])
+    csn_extract = pd.to_numeric(csn_extract, errors="coerce")
+    df.loc[mask_special, "ata_numeric"] = csn_extract[mask_special]
+    ata_col = "ata_numeric"
+    #create the ata_numeric column as per the steps given and change the remarks if found in LRU file
  
     # work only on rows that are still UNKNOWN for this pipeline
     remark_value = {
@@ -4326,12 +3686,37 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
     df_unknown["_orig_idx"] = df_unknown.index
  
     # ---------------- Rule 1: QEC ----------------
-    df_unknown.loc[df_unknown["ata_numeric"] <= 71, remarks_col] = "Inclusion as QEC"
+    #check the qec inclusion status for the workscope
+    ws_df = get_dataframe_by_file_and_sheet(result["dataframes"], "contract", "workscope level")
+    ws_df.columns = [str(c).strip().lower() for c in ws_df.columns]
+    
+    first_col = ws_df.columns[0]
+ 
+    # Find row where first column == "Engine Accessories"
+    engine_acc_row = ws_df[ws_df[first_col].astype(str).str.strip().str.upper() == "ENGINE ACCESSORIES"]
+    
+    if engine_acc_row.empty:
+        raise ValueError("❌ 'Engine Accessories' row not found in Workscope Level sheet.")
+    
+    # Check if workscope column exists
+    workscope = workscope.strip().lower()
+    if workscope not in ws_df.columns:
+        raise ValueError(f"❌ Workscope '{workscope}' not found in Workscope Level sheet.")
+    
+    status_value = str(engine_acc_row[workscope].iloc[0]).strip().lower()
+    
+    if(status_value == 'excluded'):
+        df_unknown[remarks_col] = "Exclusion as Workscope Exclusion"
+    
+    # else:
+    
+    
+    df_unknown.loc[df_unknown["ata_numeric"] <= 7199, remarks_col] = "Exclusion as QEC"
  
     # ---------------- Rule 2: WSPG ----------------
     wspg_df = get_dataframe_by_file_and_sheet(result["dataframes"], "contract", "wspg incl excl")
     wspg_df.columns = [str(c).strip().lower() for c in wspg_df.columns]
-    wspg_df["ata_long"] = wspg_df.iloc[:, 0].astype(str).str[:4]
+    wspg_df["ata_long"] = pd.to_numeric(wspg_df.iloc[:, 0].astype(str).str[:4], errors = "coerce")
     wspg_df["included"] = wspg_df.iloc[:, 1:].apply(
         lambda s: s.astype(str).str.upper().str.contains("X", na=False).any(), axis=1
     )
@@ -4341,7 +3726,7 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
         left_on=ata_col, right_on="ata_long",
         how="left"
     )
- 
+     
     in_72xx = df_unknown["ata_numeric"].between(7221, 7263, inclusive="both")
     df_unknown.loc[in_72xx & (df_unknown["included"] == True), remarks_col] = "Inclusion as the WKS is full"
  
@@ -4363,6 +3748,9 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
                     "material_norm": lru[part_col].astype(str).str.upper().str.strip() if part_col else pd.Series(dtype=str),
                     "desc_norm":     lru[desc_col].astype(str).str.upper().str.strip() if desc_col else pd.Series(dtype=str),
                 })
+
+                # ✅ NEW: map standardized keyword using cc_parts
+                out["std_keyword"] = out["material_norm"].map(cc_parts_map)
                 out["lru_source"] = source_label
                 return out.dropna(how="all", subset=["material_norm","desc_norm"])
             except Exception as e:
@@ -4382,17 +3770,17 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
         desc_soft = set(lru_soft["desc_norm"].dropna().tolist())
         desc_ze57 = set(lru_ze57["desc_norm"].dropna().tolist())
         
-        # # Normalize working keys
-        # work["material_norm"] = work[mat_col].astype(str).str.upper().str.strip()
-        # work["desc_norm"]     = work[keyword_col].astype(str).str.upper().str.strip()
+        # Normalize working keys
+        work["material_norm"] = work[mat_col].astype(str).str.upper().str.strip()
+        work["desc_norm"]     = work[keyword_col].astype(str).str.upper().str.strip()
  
-        # # Per-source flags
-        # work["in_lru_ze14_cat5"] = work["material_norm"].isin(mats_cat5) | work["desc_norm"].isin(desc_cat5)
-        # work["in_lru_ze14_soft"] = work["material_norm"].isin(mats_soft) | work["desc_norm"].isin(desc_soft)
-        # work["in_lru_ze57"]      = work["material_norm"].isin(mats_ze57) | work["desc_norm"].isin(desc_ze57)
+        # Per-source flags
+        work["in_lru_ze14_cat5"] = work["material_norm"].isin(mats_cat5) | work["desc_norm"].isin(desc_cat5)
+        work["in_lru_ze14_soft"] = work["material_norm"].isin(mats_soft) | work["desc_norm"].isin(desc_soft)
+        work["in_lru_ze57"]      = work["material_norm"].isin(mats_ze57) | work["desc_norm"].isin(desc_ze57)
  
-        # # Any LRU
-        # work["in_lru"] = work[["in_lru_ze14_cat5","in_lru_ze14_soft","in_lru_ze57"]].any(axis=1)
+        # Any LRU
+        work["in_lru"] = work[["in_lru_ze14_cat5","in_lru_ze14_soft","in_lru_ze57"]].any(axis=1)
         
         
         # print("work01---")
@@ -4404,8 +3792,19 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
         TARGET_DESC = "INDICATOR, FUEL FILTER CLOGGING"
         
         # Normalize working keys
+        # work["material_norm"] = work[mat_col].astype(str).str.upper().str.strip()
+        # work["desc_norm"] = work[keyword_col].astype(str).str.upper().str.strip()
+
         work["material_norm"] = work[mat_col].astype(str).str.upper().str.strip()
+ 
+        # 🔁 KEEP desc_norm (because clogging uses it)
         work["desc_norm"] = work[keyword_col].astype(str).str.upper().str.strip()
+       
+        # ✅ ADD actual description separately
+        work["desc_main"] = work[description_org].astype(str).str.upper().str.strip()
+       
+        # ✅ Normalize keyword (same column, just clean)
+        work["keyword_norm"] = work[keyword_col].astype(str).str.upper().str.strip()
         
         # EXTRA NORMALIZATION (DEBUG SAFETY)
         work["desc_norm"] = (
@@ -4481,6 +3880,13 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
         
         # --- Description match (keyword-based, ONLY for target part) ---
         all_lru_desc = desc_cat5 | desc_soft | desc_ze57
+
+        # ✅ NEW: collect all standardized keywords from LRU
+        lru_keywords = set(
+            lru_cat5["std_keyword"].dropna().tolist()
+            + lru_soft["std_keyword"].dropna().tolist()
+            + lru_ze57["std_keyword"].dropna().tolist()
+        )
         
         # ---- CHECK IF LRU HAS ANY CLOGGING PART ----
         lru_has_clogging = any(
@@ -4506,16 +3912,52 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
             work["desc_norm"].str.contains(r"\bCLOGGING\b", case=False, na=False)
         & lru_has_clogging
         )
+
+        # -------------------------------
+        # STEP 6: NORMAL MATCHING (NON-CLOGGING)
+        # -------------------------------
+        # PN match
+        work["pn_match"] = (
+            work["material_norm"].isin(mats_cat5)
+            | work["material_norm"].isin(mats_soft)
+            | work["material_norm"].isin(mats_ze57)
+        )
+        # Description match (using actual description)
+        all_lru_desc = desc_cat5 | desc_soft | desc_ze57
+        work["desc_match_main"] = work["desc_main"].isin(all_lru_desc)
+        # Keyword match (standardized)
+        work["keyword_match"] = work["keyword_norm"].isin(lru_keywords)
         
         # ================= DEBUG 6: desc_match =================
         # print("\n=== DEBUG 6: desc_match ===")
         # print(work[["desc_norm", "desc_match"]].head(10))
         
-        # --- Final LRU decision ---
+        # # --- Final LRU decision ---
+        # work["in_lru"] = np.where(
+        #     is_target_part,
+        #     work["pn_match"], # | work["desc_match"],  # PN OR DESC for target
+        #     work["pn_match"]                        # PN ONLY for others
+        # )
+
+        # ADD KEYWORD MATCH (NEW)
+        # -------------------------------
+        work["keyword_match"] = work["keyword_norm"].isin(lru_keywords)
+       
+        # -------------------------------
+        # FINAL DECISION (WITH CLOGGING SAFE)
+        # -------------------------------
         work["in_lru"] = np.where(
             is_target_part,
-            work["pn_match"] | work["desc_match"],  # PN OR DESC for target
-            work["pn_match"]                        # PN ONLY for others
+            work["pn_match"] | work["desc_match"],  # ✅ STEP 5 (clogging)
+            np.where(
+                work["pn_match"],
+                True,
+                np.where(
+                    work["desc_match_main"],
+                    True,
+                    work["keyword_match"]
+                )
+            )
         )
         
         # ================= DEBUG 7: Final decision =================
@@ -4541,52 +3983,52 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
             return ", ".join(hits) if hits else ""
         work["lru_sources"] = work.apply(_src, axis=1)
  
-        # ==== Schedule (unchanged, but uses PN first, then keyword) ====
-        def _read_schedule(sheet_substring, tag_label):
-            s = get_dataframe_by_file_and_sheet(result["dataframes"], "contract", sheet_substring).copy()
-            s.columns = [str(c).strip().lower() for c in s.columns]
-            s_mat  = next((c for c in s.columns if ("example" in c and "mpn" in c) or "material" in c), None)
-            s_desc = next((c for c in s.columns if "part" in c and "des" in c), None)
-            s_nom  = next((c for c in s.columns if "nomenclature" in c), None)
+        # # ==== Schedule (unchanged, but uses PN first, then keyword) ====
+        # def _read_schedule(sheet_substring, tag_label):
+        #     s = get_dataframe_by_file_and_sheet(result["dataframes"], "contract", sheet_substring).copy()
+        #     s.columns = [str(c).strip().lower() for c in s.columns]
+        #     s_mat  = next((c for c in s.columns if ("example" in c and "mpn" in c) or "material" in c), None)
+        #     s_desc = next((c for c in s.columns if "part" in c and "des" in c), None)
+        #     s_nom  = next((c for c in s.columns if "nomenclature" in c), None)
  
-            out = pd.DataFrame()
-            out["material_norm"] = s[s_mat].astype(str).str.upper().str.strip() if s_mat else pd.NA
-            out["desc_norm"]     = s[s_desc].astype(str).str.upper().str.strip() if s_desc else pd.NA
-            out["nomenclature"]  = s[s_nom] if s_nom in s.columns else pd.NA
-            out["part_of"]       = tag_label
-            return out
+        #     out = pd.DataFrame()
+        #     out["material_norm"] = s[s_mat].astype(str).str.upper().str.strip() if s_mat else pd.NA
+        #     out["desc_norm"]     = s[s_desc].astype(str).str.upper().str.strip() if s_desc else pd.NA
+        #     out["nomenclature"]  = s[s_nom] if s_nom in s.columns else pd.NA
+        #     out["part_of"]       = tag_label
+        #     return out
  
-        s2 = _read_schedule("schedule_2 parts", "Schedule_2")
-        s3 = _read_schedule("schedule_3 parts", "Schedule_3")
+        # s2 = _read_schedule("schedule_2 parts", "Schedule_2")
+        # s3 = _read_schedule("schedule_3 parts", "Schedule_3")
  
-        # PN-first match
-        s2_mats = set(s2["material_norm"].dropna().tolist())
-        s3_mats = set(s3["material_norm"].dropna().tolist())
+        # # PN-first match
+        # s2_mats = set(s2["material_norm"].dropna().tolist())
+        # s3_mats = set(s3["material_norm"].dropna().tolist())
  
-        work["in_s2_pn"] = work["material_norm"].isin(s2_mats)
-        work["in_s3_pn"] = work["material_norm"].isin(s3_mats)
+        # work["in_s2_pn"] = work["material_norm"].isin(s2_mats)
+        # work["in_s3_pn"] = work["material_norm"].isin(s3_mats)
  
-        # If PN not found, try keyword (description) match
-        s2_desc = set(s2["desc_norm"].dropna().tolist())
-        s3_desc = set(s3["desc_norm"].dropna().tolist())
+        # # If PN not found, try keyword (description) match
+        # s2_desc = set(s2["desc_norm"].dropna().tolist())
+        # s3_desc = set(s3["desc_norm"].dropna().tolist())
  
-        work["in_s2_kw"] = (~work["in_s2_pn"]) & work["desc_norm"].isin(s2_desc)
-        work["in_s3_kw"] = (~work["in_s3_pn"]) & work["desc_norm"].isin(s3_desc)
+        # work["in_s2_kw"] = (~work["in_s2_pn"]) & work["desc_norm"].isin(s2_desc)
+        # work["in_s3_kw"] = (~work["in_s3_pn"]) & work["desc_norm"].isin(s3_desc)
  
-        work["in_s2"] = work["in_s2_pn"] | work["in_s2_kw"]
-        work["in_s3"] = work["in_s3_pn"] | work["in_s3_kw"]
+        # work["in_s2"] = work["in_s2_pn"] | work["in_s2_kw"]
+        # work["in_s3"] = work["in_s3_pn"] | work["in_s3_kw"]
  
-        # small audit helpers
-        work["schedule_part_of"] = np.select(
-            [work["in_s2"], work["in_s3"]],
-            ["Schedule_2", "Schedule_3"],
-            default=""
-        )
-        work["schedule_match_source"] = np.select(
-            [work["in_s2_pn"]|work["in_s3_pn"], work["in_s2_kw"]|work["in_s3_kw"]],
-            ["pn","keyword"],
-            default=""
-        )
+        # # small audit helpers
+        # work["schedule_part_of"] = np.select(
+        #     [work["in_s2"], work["in_s3"]],
+        #     ["Schedule_2", "Schedule_3"],
+        #     default=""
+        # )
+        # work["schedule_match_source"] = np.select(
+        #     [work["in_s2_pn"]|work["in_s3_pn"], work["in_s2_kw"]|work["in_s3_kw"]],
+        #     ["pn","keyword"],
+        #     default=""
+        # )
  
         # ==== Remarks per rules ====
         crit_terms = ["OIL SCAVENGE", "SCAVENGE", "SCA"]
@@ -4595,15 +4037,20 @@ def apply_qec_lru_logic(result: dict, main_df: pd.DataFrame, pipeline_type: str)
  
         still_unknown = work[remarks_col].isna() | (work[remarks_col].astype(str).str.strip() == "") | work[remarks_col].astype(str).str.upper().eq(remark_value)
         #chaange---remarks-1/8/2026
+        # if pipeline_type.lower() == "material":
+        #     work.loc[still_unknown & work["in_lru"] & work["in_s2"], remarks_col] = "ACC/LRU Normal Inclusion"
+        #     work.loc[still_unknown & work["in_lru"] & work["in_s3"], remarks_col] = "ACC/LRU Normal Inclusion"
+        #     work.loc[still_unknown & ~(work["in_s2"] | work["in_s3"]), remarks_col] = "ACC/LRU Normal Inclusion"
         if pipeline_type.lower() == "material":
-            work.loc[still_unknown & work["in_lru"] & work["in_s2"], remarks_col] = "ACC/LRU Normal Inclusion"
-            work.loc[still_unknown & work["in_lru"] & work["in_s3"], remarks_col] = "ACC/LRU Normal Inclusion"
-            work.loc[still_unknown & ~(work["in_s2"] | work["in_s3"]), remarks_col] = "ACC/LRU Normal Inclusion"
+            work.loc[still_unknown & work["in_lru"], remarks_col] = "ACC/LRU Normal Exclusion"
+            work.loc[still_unknown & ~(work["in_lru"]), remarks_col] = "ACC/LRU Normal Inclusion"
        
         elif pipeline_type.lower() in ("repair", "vendor"):
-            work.loc[still_unknown & work["in_s2"], remarks_col] = "ACC/LRU schedule 2 Inclusion"
-            work.loc[still_unknown & work["in_s3"], remarks_col] = "Exclusion as LRU schedule 3 parts"
-            work.loc[still_unknown & ~(work["in_s2"] | work["in_s3"]), remarks_col] = "Non-LRU Inclusion"
+            work.loc[still_unknown & work["in_lru"], remarks_col] = "ACC/LRU Normal Exclusion"
+        # elif pipeline_type.lower() in ("repair", "vendor"):
+        #     work.loc[still_unknown & work["in_s2"], remarks_col] = "ACC/LRU schedule 2 Inclusion"
+        #     work.loc[still_unknown & work["in_s3"], remarks_col] = "Exclusion as LRU schedule 3 parts"
+        #     work.loc[still_unknown & ~(work["in_s2"] | work["in_s3"]), remarks_col] = "Non-LRU Inclusion"
  
         # write updated remarks + audit cols back to df_unknown
         cols_to_push = [remarks_col, "in_lru","in_lru_ze14_cat5","in_lru_ze14_soft","in_lru_ze57",
@@ -4806,25 +4253,73 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
     repair_qty_col   = next((c for c in repair_df.columns if "inspected quantity" in c or c in ("qty","quantity")), None)
     repair_part_col  = next((c for c in repair_df.columns if "inspected part" in c or ("part" in c and "number" in c)), None)
     repair_desc_col  = next((c for c in repair_df.columns if "repair description" in c or ("repair" in c and "description" in c)), None)
-
+ 
  
     repair_num_col        = next((c for c in new_crd_df.columns if "repair" in c and "number" in c and "child" not in c), None)
     crd_part_num_col      = next((c for c in new_crd_df.columns if "part" in c and "number" in c), None)
     crd_child_repair_col  = next((c for c in new_crd_df.columns if "child repair number" in c and "number" in c), None)
     price_col             = next((c for c in new_crd_df.columns if c.strip().lower() == "price"), None)
     crd_rep_des             = next((c for c in new_crd_df.columns if c.strip().lower() == "repair description"), None)
-    
-    
+    comments             = next((c for c in new_crd_df.columns if c.strip().lower() == "comments"), None)
+    comp_desc_crd             = next((c for c in new_crd_df.columns if c.strip().lower() == "component description"), None)
+   
+    cc_parts_df = get_dataframe_by_file_and_sheet(
+        all_dataframes=result["dataframes"],
+        file_key="contract",
+        sheet_name_substring="cc part number"
+    )
+   
+    part_num_col = next((col for col in cc_parts_df.columns if "part" in col and "num" in col), None)
+    keyword_col = next((col for col in cc_parts_df.columns if "part" in col and "keyword" in col), None)
+   
+    # Normalize
+    cc_parts_df[part_num_col] = cc_parts_df[part_num_col].astype(str).str.strip().str.upper()
+    cc_parts_df[keyword_col] = cc_parts_df[keyword_col].astype(str).str.strip().str.upper()
+   
+   
     if not all([code_col, hours_col]):
         raise ValueError("[ERROR] ❌ Required columns not found in Internal Repair file (need 'Repair Code' and 'Repair Hours').")
     if not all([crd_part_num_col, repair_num_col]) or price_col not in new_crd_df.columns:
         raise ValueError("[ERROR] ❌ Required columns not found in CRD file (need Part Number, Repair Number, Price).")
  
     # --- Extract short code from 'Repair Code' (part after '-') ---
-    repair_df["extracted_repair_code"] = repair_df[code_col].apply(
-        lambda x: re.findall(r'-([A-Z0-9]+)', str(x))[0] if '-' in str(x) else None
-    )
-
+   
+    # repair_df["extracted_repair_code"] = repair_df[code_col].apply(
+    #     lambda x: re.findall(r'-([A-Z0-9]+)', str(x))[0] if '-' in str(x) else None
+    # )
+   
+    def normalize_repair_code(val):
+ 
+        if "-" not in str(val):
+            return None
+   
+        code = re.findall(r'-([A-Z0-9]+)', str(val).upper())
+        if not code:
+            return None
+   
+        code = code[0]
+   
+        # Apply special logic only for R codes
+        if code.startswith("R"):
+   
+            # Remove trailing alphabet
+            code = re.sub(r'[A-Z]$', '', code)
+   
+            digits = code[1:]
+   
+            # Pad digits to length 3
+            if digits.isdigit() and len(digits) < 3:
+                digits = digits.zfill(3)
+   
+            code = "R" + digits
+   
+        return code
+   
+   
+    repair_df["extracted_repair_code"] = repair_df[code_col].apply(normalize_repair_code)
+   
+   
+ 
     # Extract SB Codes
     repair_df["sb_clean"] = repair_df[repair_desc_col].apply(extract_clean_sb)
  
@@ -4835,30 +4330,43 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
     # print("repair_df :", repair_df["extracted_repair_code"].unique())
     # repair_df = repair_df[~(repair_df["extracted_repair_code"].astype(str).str.startswith("S", na=False))]
     # print("repair_df :", repair_df["extracted_repair_code"].unique())
-
+ 
     repair_df["extracted_repair_code"] = repair_df["extracted_repair_code"].astype(str).str.strip().str.upper()
     repair_df[repair_part_col]         = repair_df[repair_part_col].astype(str).str.strip().str.upper()
     repair_df[repair_desc_col]         = repair_df[repair_desc_col].astype(str).str.strip().str.upper()
-    
+   
  
     new_crd_df[crd_part_num_col]       = new_crd_df[crd_part_num_col].astype(str).str.strip().str.upper()
     new_crd_df[repair_num_col]         = new_crd_df[repair_num_col].astype(str).str.strip().str.upper()
     new_crd_df[crd_rep_des]         = new_crd_df[crd_rep_des].astype(str).str.strip().str.upper()
-    
+    new_crd_df[comp_desc_crd]         = new_crd_df[comp_desc_crd].astype(str).str.strip().str.upper()
+   
+    # merge CRD with CC Part Number mapping
+    new_crd_df = new_crd_df.merge(
+        cc_parts_df[[part_num_col, keyword_col]],
+        left_on=crd_part_num_col,
+        right_on=part_num_col,
+        how="left"
+    )
+    # normalized component description
+    new_crd_df["normalized_component_description"] = new_crd_df[keyword_col]
+   
+   
+   
     new_crd_df.rename(columns={crd_rep_des : "crd_rep_description"}, inplace=True)
-    
-    
-    
+   
+   
+   
     if crd_child_repair_col:
         new_crd_df[crd_child_repair_col] = new_crd_df[crd_child_repair_col].astype(str).str.strip().str.upper()
-
+ 
     # Explode Child Repair Numbers
     crd_child_num_explode_df = explode_child_repair_numbers(new_crd_df, crd_child_repair_col)
-    
-
+   
+ 
     # --- Step-1: merge on (Part, Repair Number) ---
     merged_df = repair_df.merge(
-        crd_child_num_explode_df[[crd_part_num_col, repair_num_col, crd_child_repair_col, price_col,"crd_rep_description"]],
+        crd_child_num_explode_df[[crd_part_num_col, repair_num_col, crd_child_repair_col, price_col,"crd_rep_description",comments,comp_desc_crd]],
         left_on=[repair_part_col, "extracted_repair_code"],
         right_on=[crd_part_num_col, repair_num_col],
         how="left",
@@ -4867,108 +4375,313 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
     merged_df.rename(columns={repair_num_col : "crd_repair_number"}, inplace=True)
     merged_df.to_excel("merged_df_repair_v1.xlsx", index=False)
 
+    # ==============================
+    # STEP 1.1: HANDLE MULTIPLE CRD MATCHES (DESCRIPTION FILTER)
+    # ==============================
     
+    print("\n===== STEP 1.1 : MULTI-MATCH DESCRIPTION FILTER =====")
+    
+    # Normalize descriptions
+    merged_df["_rep_desc_norm"] = (
+        merged_df["repair description"]
+        .astype(str).str.strip().str.upper()
+    )
+    
+    merged_df["_crd_desc_norm"] = (
+        merged_df["crd_rep_description"]
+        .astype(str).str.strip().str.upper()
+    )
+    
+    group_cols = ["inspected part no.", "extracted_repair_code"]
+    
+    for (part, code), grp in merged_df.groupby(group_cols):
+    
+        if len(grp) == 1:
+            continue  # nothing to fix
+    
+        # Identify matching rows
+        match_mask = grp["_rep_desc_norm"] == grp["_crd_desc_norm"]
+    
+        match_count = match_mask.sum()
+    
+        if match_count == 1:
+            # ✅ Only ONE correct row → zero others
+            idx_to_zero = grp.loc[~match_mask].index
+    
+            print(f"Part: {part}, Code: {code} → Single match found, zeroing others")
+    
+            merged_df.loc[idx_to_zero, price_col] = 0
+    
+        elif match_count > 1:
+            # ✅ Multiple matches → keep them, zero rest
+            idx_to_zero = grp.loc[~match_mask].index
+    
+            print(f"Part: {part}, Code: {code} → Multiple matches, zeroing non-matches")
+    
+            merged_df.loc[idx_to_zero, price_col] = 0
+    
+        else:
+            # ❗ No match → KEEP ALL
+            print(f"Part: {part}, Code: {code} → No match, keeping all rows")
+   
     # --- Step-2: for rows with no price, merge on (Part, Child Repair Number) ---
     need_child = merged_df[price_col].isna()
-
+ 
     if need_child.any() and crd_child_repair_col: # and crd_child_repair_col:
-
+ 
         child_map = crd_child_num_explode_df[[crd_part_num_col, crd_child_repair_col, price_col]].dropna(
             subset=[crd_child_repair_col]
         ).copy()
-
+ 
         child_map[crd_part_num_col] = child_map[crd_part_num_col].astype(str).str.strip().str.upper()
         child_map[crd_child_repair_col] = child_map[crd_child_repair_col].astype(str).str.strip().str.upper()
-
+ 
         # print("2: child_map :", child_map[crd_child_repair_col].unique())
-
+ 
         to_fix = merged_df.loc[need_child, [repair_part_col, "extracted_repair_code"]].copy()
         to_fix[repair_part_col] = to_fix[repair_part_col].astype(str).str.strip().str.upper()
         to_fix["extracted_repair_code"] = to_fix["extracted_repair_code"].astype(str).str.strip().str.upper()
         to_fix["_idx"] = to_fix.index
-
+ 
         retry = to_fix.merge(
             child_map.rename(columns={crd_child_repair_col: "_child_code"}),
             left_on=[repair_part_col, "extracted_repair_code"],
             right_on=[crd_part_num_col, "_child_code"],
             how="left"
         ).set_index("_idx")
-
+ 
         # print("1: child_map :", retry["_child_code"].unique())
-
+ 
         retry_price_and_child_rep_num = retry.groupby(level=0).agg(
             **{
                 "_child_price": (price_col, "first"),
                 "_child_code_out": ("_child_code", "first"),
             }
         )
-
+ 
         if crd_child_repair_col not in merged_df.columns:
             merged_df[crd_child_repair_col] = pd.NA
-
-        # assign price and child code back by original indicies 
+ 
+        # assign price and child code back by original indicies
         merged_df.loc[retry_price_and_child_rep_num.index, price_col] = pd.to_numeric(
             retry_price_and_child_rep_num["_child_price"], errors="coerce"
         ).values
         merged_df.loc[retry_price_and_child_rep_num.index, crd_child_repair_col] = retry_price_and_child_rep_num["_child_code_out"].values
-
-
+ 
+ 
     # Ensure numeric price
     merged_df[price_col] = pd.to_numeric(merged_df[price_col], errors="coerce")
-    
+   
     merged_df.to_excel("merged_df_repair_v2.xlsx", index=False)
-    
+   
+    # ==============================
+    # STEP-3 : COMMENT MATCH LOGIC
+    # ==============================
+   
+    print("\n===== STEP 3 : COMMENT MATCHING STARTED =====")
+   
+    need_comment_match = merged_df[price_col].isna()
+   
+    print(f"Rows needing comment match: {need_comment_match.sum()}")
+   
+    if need_comment_match.any() and comments:
+   
+        comment_map = new_crd_df[[crd_part_num_col, price_col, comments]].copy()
+   
+        comment_map[crd_part_num_col] = comment_map[crd_part_num_col].astype(str).str.strip().str.upper()
+        comment_map[comments] = comment_map[comments].astype(str).str.upper()
+   
+        print(f"Total CRD rows available for comment search: {len(comment_map)}")
+   
+        to_fix = merged_df.loc[need_comment_match, [repair_part_col, "extracted_repair_code"]].copy()
+        to_fix["_idx"] = to_fix.index
+   
+        results = []
+   
+        for idx, row in to_fix.iterrows():
+   
+            part = str(row[repair_part_col]).strip().upper()
+            code = str(row["extracted_repair_code"]).strip().upper()
+   
+            # print("\n-----------------------------------")
+            # print(f"Checking Row Index : {idx}")
+            # print(f"Part Number        : {part}")
+            # print(f"Repair Code Search : {code}")
+   
+            matches = comment_map[
+                (comment_map[crd_part_num_col] == part) &
+                (comment_map[comments].str.contains(code, na=False))
+            ]
+   
+            if not matches.empty:
+   
+                price_val = matches.iloc[0][price_col]
+   
+                print("✅ MATCH FOUND IN COMMENTS")
+                print(f"Assigned Price : {price_val}")
+   
+                results.append((idx, price_val))
+   
+                # print("❌ No match found in comments")
+   
+        print("\n===== COMMENT MATCH SUMMARY =====")
+        print(f"Total matches found : {len(results)}")
+   
+        for idx, price_val in results:
+            merged_df.loc[idx, price_col] = pd.to_numeric(price_val, errors="coerce")
+   
+    print("===== STEP 3 : COMMENT MATCHING COMPLETED =====\n")
+   
+    # ==============================
+    # STEP-4 : PN-INDEPENDENT MATCH
+    # ==============================
+   
+    print("\n===== STEP 4 : PN INDEPENDENT MATCH STARTED =====")
+   
+    need_fallback = merged_df[price_col].isna()
+   
+    print("Rows needing fallback:", need_fallback.sum())
+   
+    if need_fallback.any():
+   
+        # normalize ATA
+        merged_df["ata chapter"] = merged_df["ata chapter"].astype(str).str.strip().str.upper()
+        new_crd_df["ata"] = new_crd_df["ata"].astype(str).str.strip().str.upper()
+   
+       
+   
+        merged_df["genpact_part_keywords"] = (
+            merged_df["genpact_part_keywords"]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
+   
+        for idx in merged_df.loc[need_fallback].index:
+   
+            rep_code = merged_df.at[idx, "extracted_repair_code"]
+            ata_val = merged_df.at[idx, "ata chapter"]
+            keyword = merged_df.at[idx, "genpact_part_keywords"]
+            rep_desc = merged_df.at[idx, "repair description"]
+   
+            # Step-1: repair code match
+            crd_subset = new_crd_df[
+                (new_crd_df[repair_num_col] == rep_code) |
+                (new_crd_df[crd_child_repair_col] == rep_code) |
+                (new_crd_df[comments].str.contains(rf"\b{rep_code}\b", na=False))
+            ]
+   
+            if crd_subset.empty:
+                continue
+   
+            # Step-2: ATA match
+            crd_subset = crd_subset[crd_subset["ata"] == ata_val]
+   
+            if crd_subset.empty:
+                continue
+   
+            # Step-3: component description match
+            desc_match = crd_subset[
+                # crd_subset["normalized_component_description"] == keyword
+                crd_subset["normalized_component_description"].str.contains(
+                    rf"\b{keyword}\b", na=False
+                )
+            ]
+   
+            if desc_match.empty:
+                continue
+   
+            # Step-4: keyword similarity
+            desc_match["similarity"] = desc_match["crd_rep_description"].apply(
+                lambda x: fuzz.token_set_ratio(str(x), str(rep_desc))
+            )
+   
+            desc_match = desc_match[desc_match["similarity"] >= 60]
+   
+            if desc_match.empty:
+                continue
+   
+            # multiple prices → average
+            prices = desc_match[price_col].astype(float).dropna()
+ 
+            if prices.empty:
+                continue
+           
+            # If all prices same → average (same value)
+            if prices.nunique() == 1:
+                price_val = prices.mean()
+            else:
+                # If different prices → take lowest
+                price_val = prices.min()
+           
+            merged_df.at[idx, price_col] = price_val
+           
+            print("Matched row:", idx, "Price assigned:", price_val)
+   
+            print("Matched row:", idx, "Price assigned:", price_val)
+   
+    print("===== STEP 4 : PN INDEPENDENT MATCH COMPLETED =====\n")
+   
+   
     # Ensure blanks are handled properly
     merged_df["crd_repair_number"] = merged_df["crd_repair_number"].fillna("").astype(str).str.strip()
     merged_df["child repair number"] = merged_df["child repair number"].fillna("").astype(str).str.strip()
     merged_df["repair code group & code"] = merged_df["repair code group & code"].fillna("").astype(str)
     merged_df["repair description"] = (merged_df["repair description"].fillna("").astype(str).str.strip())
-    
+   
+    merged_df.to_excel("merged_df_repair_v2_child_rep_num_v0.xlsx", index=False)
+   
+   
+   
     def process_group(group):
-        # Process separately for each repair description
-        for repair_desc, sub_group in group.groupby("repair description"):
-    
-            eligible_mask = (
-                (sub_group["crd_repair_number"] == "") &
-                (sub_group["child repair number"] != "")
-            )
-    
-            eligible_rows = sub_group[eligible_mask]
-    
-            # If fewer than 2 eligible rows → nothing to combine
-            if len(eligible_rows) <= 1:
+ 
+        # rows where child repair logic applied
+        eligible_mask = (
+            (group["crd_repair_number"] == "") &
+            (group["child repair number"] != "") &
+            (group["extracted_repair_code"] == group["child repair number"])
+        )
+   
+        eligible_rows = group[eligible_mask]
+   
+        if eligible_rows.empty:
+            return group
+   
+        # group only by price
+        for price, sub_group in eligible_rows.groupby("price"):
+   
+            if len(sub_group) <= 1:
                 continue
-    
-            # --- Combine repair codes ONLY from eligible rows ---
+   
+            # combine repair codes
             combined_codes = (
-                eligible_rows["repair code group & code"]
-                .loc[eligible_rows["repair code group & code"] != ""]
+                sub_group["repair code group & code"]
+                .loc[sub_group["repair code group & code"] != ""]
                 .unique()
             )
+   
             combined_codes_str = ",".join(combined_codes)
-    
-            # Apply combined repair code only to eligible rows
+   
+            # assign merged repair code
+            group.loc[sub_group.index, "repair code group & code"] = combined_codes_str
+   
+            # keep price only for first row
+            first_idx = sub_group.index[0]
+   
             group.loc[
-                eligible_rows.index,
-                "repair code group & code"
-            ] = combined_codes_str
-    
-            # --- Price logic: zero out only eligible rows except first ---
-            first_idx = eligible_rows.index[0]
-            group.loc[
-                eligible_rows.index.difference([first_idx]),
+                sub_group.index.difference([first_idx]),
                 "price"
             ] = 0
-    
+   
         return group
-    
-    
+   
+   
     merged_df = (
         merged_df
         .groupby("inspected part no.", group_keys=False)
         .apply(process_group)
     )
-
+ 
     merged_df.to_excel("merged_df_repair_v2_child_rep_num.xlsx", index=False)
  
     # === Keep your downstream logic unchanged ===
@@ -4988,20 +4701,20 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
  
     # Extended = Qty * total_price_final (assumes qty column present/clean)
     merged_df["extended_price_final"] = merged_df[repair_qty_col] * merged_df["total_price_final"]
-        
+       
     # Keep non-zero totals, de-dup
     merged_df = merged_df[merged_df["total_price_final"] != 0].copy()
     merged_df.drop_duplicates(inplace=True)
     merged_df.to_excel("merged_df_repair_v3.xlsx", index=False)
-    
-    
+   
+   
     # Checking for Part Description if PN, Repair Code, matched then (New Scenario 23/1/2026)
-    
+   
     # ==============================
     # WORKING COPY
     # ==============================
     df = merged_df.copy()
-    
+   
     # ==============================
     # NORMALIZATION (strip + upper)
     # ==============================
@@ -5009,22 +4722,22 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
         df["extracted_repair_code"]
         .astype(str).str.strip().str.upper()
     )
-    
+   
     df["_rep_desc_norm"] = (
         df["repair description"]
         .astype(str).str.strip().str.upper()
     )
-    
+   
     df["_crd_code_norm"] = (
         df["crd_repair_number"]
         .astype(str).str.strip().str.upper()
     )
-    
+   
     df["_crd_desc_norm"] = (
         df["crd_rep_description"]
         .astype(str).str.strip().str.upper()
     )
-    
+   
     # ==============================
     # FIND DUPLICATE PART NUMBERS
     # ==============================
@@ -5032,52 +4745,52 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
         subset=["inspected part no."],
         keep=False
     )
-    
+   
     # print("\n===== DUPLICATE PART NUMBER CHECK =====")
     # print(f"Total rows        : {len(df)}")
     # print(f"Duplicate PN rows : {dup_pn_mask.sum()}")
-    
+   
     rows_to_drop = []
-    
+   
     # ==============================
     # PROCESS EACH DUPLICATE PN
     # ==============================
     for part_no, grp in df[dup_pn_mask].groupby("inspected part no."):
-    
+   
         # print("\n--------------------------------------------------")
         # print(f"Processing Part No : {part_no}")
         # print(f"Total Rows         : {len(grp)}")
-    
+   
         # ---- CRD MATCH CHECK ----
         crd_match_mask = (
             (grp["_rep_code_norm"] == grp["_crd_code_norm"]) &
             (grp["_rep_desc_norm"] == grp["_crd_desc_norm"])
         )
-    
+   
         crd_matched = grp[crd_match_mask]
-    
+   
         if crd_matched.empty:
             # print("❌ No CRD-matched row found → skipping")
             continue
-    
+   
         # ---- KEEP FIRST CRD MATCH ----
         keep_index = crd_matched.index[0]
         keep_row = df.loc[keep_index]
-    
+   
         # print("\n✅ CRD MATCH FOUND")
     #     print(f"""
     # Kept Row Index      : {keep_index}
     # Repair Code         : {keep_row['extracted_repair_code']}
     # Repair Description : {keep_row['repair description']}
     # """)
-    
+   
         # ---- NUMERIC VALIDATION (NEW) ----
         qty_col = "inspected quantity"
         rh_col  = "repair hours"
         toh_col = "total order hours"
-    
+   
         numeric_cols = [qty_col, rh_col, toh_col]
-    
+   
         # Compare numeric values with kept row
         numeric_match_mask = (
             (pd.to_numeric(grp[qty_col], errors="coerce").fillna(0)
@@ -5087,22 +4800,22 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
             (pd.to_numeric(grp[toh_col], errors="coerce").fillna(0)
                 == pd.to_numeric(keep_row[toh_col], errors="coerce"))
         )
-    
+   
         if not numeric_match_mask.all():
             # print("⚠ Numeric mismatch detected → skipping deletion")
             continue
-    
+   
         print("✅ Numeric values match across duplicate rows")
-    
+   
         # ---- DELETE ALL OTHER SAME CODE + DESC ROWS ----
         delete_mask = (
             (grp["_rep_code_norm"] == keep_row["_rep_code_norm"]) &
             (grp["_rep_desc_norm"] == keep_row["_rep_desc_norm"]) &
             (grp.index != keep_index)
         )
-    
+   
         delete_rows = grp[delete_mask]
-    
+   
         for idx, row in delete_rows.iterrows():
     #         print("🗑 DELETING ROW")
     #         print(f"""
@@ -5114,21 +4827,21 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
     # Total Order Hours   : {row[toh_col]}
     # """)
             rows_to_drop.append(idx)
-    
+   
     # ==============================
     # APPLY DELETION
     # ==============================
     before_rows = len(df)
-    
+   
     merged_df_final = df.drop(index=rows_to_drop).reset_index(drop=True)
-    
+   
     after_rows = len(merged_df_final)
-    
+   
     print("\n===== FINAL SUMMARY =====")
     print(f"Rows before cleanup : {before_rows}")
     print(f"Rows after cleanup  : {after_rows}")
     print(f"Rows removed        : {before_rows - after_rows}")
-    
+   
     # ==============================
     # CLEANUP HELPER COLUMNS
     # ==============================
@@ -5142,17 +4855,16 @@ def compute_repair_total_price(result: dict, repair_df: pd.DataFrame, new_crd_df
         inplace=True,
         errors="ignore"
     )
-    
+   
     # ==============================
     # EXPORT
     # ==============================
     merged_df_final.to_excel("merged_df_repair_FINAL.xlsx", index=False)
-    
+   
     print("\n✅ File saved: merged_df_repair_FINAL.xlsx")
-    
-    
+   
+   
     # mmmmm
-    
  
     return merged_df_final, labor_amount, new_parts_non_llp, new_parts_llp, cfe
 
@@ -5182,7 +4894,9 @@ def get_escalation_values(result: dict, induction_date: datetime) -> dict:
             "over and above labor",
             "over and above labour",
             "over above labor",
-            "over above labour"
+            "over above labour",
+            "over / above labor",
+            "over / above labour"
         ],
         ""
         "new_parts_non_llp": ["new parts (non-llp)"],
@@ -5246,7 +4960,7 @@ def get_escalation_values(result: dict, induction_date: datetime) -> dict:
     extract_values(search_patterns["cfe"], results["cfe"])
     return results
 
-def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_filtered):
+def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_filtered, repair_blade_df):
     """
     Process internal repair records to extract S-codes and SB references, and enrich with contract SB info.
  
@@ -5258,7 +4972,7 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     Returns:
     - Merged/enriched DataFrame with SB remarks and part mappings
     """
-
+    print("=======START apply_repair_sb_logic =======")
     internal_repair_df = get_dataframe_by_file_and_sheet(
         all_dataframes=result["dataframes"],
         file_key="internal",
@@ -5271,7 +4985,6 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     
     
     
- 
     # Step 1: Filter only rows with "S" codes (4-character alphanumeric, starts with S)
     s_code_pattern = r"\bS[A-Z0-9]{3}\b"
     code_col = next((col for col in df.columns if "repair code group & code" in col), None)
@@ -5287,7 +5000,7 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
         file_key="contract",
         sheet_name_substring="cc part"
     )
-            # Normalize column names
+    # Normalize column names
     cc_parts_df.columns = [col.strip().lower() for col in cc_parts_df.columns]
     print("contract_cc")
  
@@ -5316,7 +5029,6 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
         raise ValueError("Could not find 'Repair Code Group & Code' column.")
  
     df = df[df[code_col].astype(str).str.contains(s_code_pattern, na=False, regex=True)].copy()
- 
     # Step 2: Extract SB patterns like 72-1093, 73-2312, or malformed like 72-940
     def extract_sb_pattern(text):
         """
@@ -5333,9 +5045,8 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
                 suffix = matches[0].zfill(4)  # pad to 4 digits
                 return f"{prefix}-{suffix}"
         return None
- 
     df["Extracted SB"] = df[desc_col].apply(extract_sb_pattern)
-    # df.to_excel("repair_service_bulletin_irv2.xlsx", index=False)
+    df.to_excel("repair_service_bulletin_irv2.xlsx", index=False)
  
     # Step 3: Drop rows where SB couldn't be extracted
     df = df[df["Extracted SB"].notna()].copy()
@@ -5347,6 +5058,7 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     if "sb_x" not in sb_filtered.columns:
         raise ValueError("'sb_filtered_df' must have a column named 'sb_x'")
     
+    # ????????????????????????????????????????????????
     condition = sb_filtered['sb_x'].str.contains('72-0119', case=False, na=False)
    
     if condition.any():
@@ -5363,13 +5075,13 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
  
     
     merged_df = df.merge(sb_filtered, left_on="Extracted SB", right_on="sb_x", how="left")
-    # merged_df.to_excel("sb_fil_intrep_SB.xlsx", index=False)
+    merged_df.to_excel("sb_fil_intrep_SB.xlsx", index=False)
  
     # Step 5: Join with Contract SB sheet to get Repair SB Remarks and other fields
     contract_sb_df = get_dataframe_by_file_and_sheet(
-    all_dataframes=result["dataframes"],
-    file_key="contract",
-    sheet_name_substring="sb"   # adjust if your tab is named differently
+        all_dataframes=result["dataframes"],
+        file_key="contract",
+        sheet_name_substring="sb"   # adjust if your tab is named differently
     ).copy()
 
     contract_sb_df.columns = [col.strip().lower() for col in contract_sb_df.columns]
@@ -5388,6 +5100,7 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
         on="Extracted SB",
         how="left"
     )
+    
 
     pattern = r"\bS[A-Z0-9]{3}\b"
     final_df = final_df[final_df[code_col].astype(str).str.contains(pattern, regex=True, na=False)]
@@ -5421,7 +5134,7 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     
     
     print("final_df_cs")
-    # final_df.to_excel("repair_service_bulletin_remarks_cs.xlsx", index=False)
+    final_df.to_excel("repair_service_bulletin_remarks_cs.xlsx", index=False)
     
 
     # Keep only rows where SB was found
@@ -5442,7 +5155,6 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     crd_price_col     = next((c for c in crd.columns if c.strip().lower() == "price"), None)
     ata_col_crd     = next((c for c in crd.columns if c.strip().lower() == "ata"), None)
     crd_desc_col     = next((c for c in crd.columns if c.strip().lower() == "component description"), None)
-    
     
     if not all([crd_part_col, crd_repair_col, crd_price_col]):
         raise ValueError("CRD file missing required columns (part number / repair number / price).")
@@ -5485,7 +5197,7 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     if crd_child_col:
         crd["_sb6_child"] = crd[crd_child_col].apply(crd_to_sb6)
     
-    # crd.to_excel("repair_service_bulletin_remarks_crd.xlsx", index=False)
+    crd.to_excel("repair_service_bulletin_remarks_crd.xlsx", index=False)
     
     # Step 2a: merge on (Part, sb6) to CRD repair number
     print("Step_2a")
@@ -5498,9 +5210,8 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
         suffixes=("", "_by_repair")
     )
     
-    # merged.to_excel("repair_service_bulletin_remarks_prev1.xlsx", index=False)
+    merged.to_excel("repair_service_bulletin_remarks_prev1.xlsx", index=False)
     
- 
     # Step 2b: fallback to child repair number where price is missing
     if crd_child_col:
         print("Step_2b")
@@ -5516,7 +5227,7 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
         merged[crd_price_col] = merged[crd_price_col].fillna(
             pd.to_numeric(child_merge[f"{crd_price_col}_child"], errors="coerce")
         )
-    
+    merged.to_excel("repair_service_bulletin_remarks_prev2.xlsx", index=False)
     # ---------- Step 2c: SB + ATA + Description (PN-independent) ----------
     if ata_chap and ata_col_crd:
     
@@ -5588,6 +5299,8 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     
     
     merged[crd_price_col] = pd.to_numeric(merged[crd_price_col], errors="coerce")
+    
+    merged.to_excel("repair_service_bulletin_remarks_prev3.xlsx", index=False)
  
     # ---------- Step 3: Compute totals (labor fallback) ----------
     # Honor passed-in labor_amount; if None, read from escalation
@@ -5617,10 +5330,20 @@ def apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_f
     for c in ("total_price_final", "extended_price_final", "sb_total_price"):
         if c in merged.columns:
             merged[c] = pd.to_numeric(merged[c], errors="coerce").round(2)
- 
+    merged.to_excel("repair_service_bulletin_remarks_prev4.xlsx", index=False)
     merged = merged[merged["total_price_final"].fillna(0) != 0].copy()
+    merged.to_excel("repair_service_bulletin_remarks_prev5.xlsx", index=False)
     merged.drop_duplicates(inplace=True)
-
+    # merged = apply_sb_cap(df= merged, pipeline_type = "repair", sb_remarks_col="repair sb remarks", price_col= "total_price_final")
+    merged.to_excel("repair_service_bulletin_remarks_before_removing_scrap.xlsx", index=False)
+    
+    # Removing the Scrap Identified PN
+    scrap_unknown = repair_blade_df.copy()
+    scrap_unknown = scrap_unknown[['inspected part no.', 'genpact_part_keywords', 'remarks']]
+    scrap_unknown = scrap_unknown[scrap_unknown['remarks'].isin(['Inclusion', 'Exclusion as Scrap repair'])]
+    exclude_list = scrap_unknown['inspected part no.'].unique()
+    merged = merged[~merged[inspect_col].isin(exclude_list)]
+        
     merged.to_excel("repair_service_bulletin_remarks.xlsx", index=False)
     # rrrrr
     return merged
@@ -5953,6 +5676,12 @@ def write_dfs_with_gaps(
  
     # Write each DataFrame
     for idx, df in enumerate(dfs):
+        # Extract and drop 'Price From' Col
+        price_from_values = []
+        if 'Price From' in df.columns:
+            price_from_values = df['Price From'].astype(str).tolist()
+            df = df.drop(columns=['Price From'])
+            
         start_row = current_row
         start_col = 2  # Column B
         # end_row = start_row + len(df)
@@ -5972,7 +5701,8 @@ def write_dfs_with_gaps(
             "start_col": start_col,
             "end_col": end_col,
             "num_rows": len(df),
-            "num_cols": len(df.columns)
+            "num_cols": len(df.columns),
+            "price_from_data": price_from_values
         })
  
         # Prepare for next block
@@ -6660,17 +6390,17 @@ def annotate_material_with_schedule_and_eipc_from_store(
         return f"{s[0:2]}-{s[2:4]}-{s[4:6]}"
  
     # ---------- load inputs ----------
-    s2 = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key=contract_file_key,
-        sheet_name_substring=schedule2_substring
-    ).copy()
+    # s2 = get_dataframe_by_file_and_sheet(
+    #     all_dataframes=result["dataframes"],
+    #     file_key=contract_file_key,
+    #     sheet_name_substring=schedule2_substring
+    # ).copy()
  
-    s3 = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key=contract_file_key,
-        sheet_name_substring=schedule3_substring
-    ).copy()
+    # s3 = get_dataframe_by_file_and_sheet(
+    #     all_dataframes=result["dataframes"],
+    #     file_key=contract_file_key,
+    #     sheet_name_substring=schedule3_substring
+    # ).copy()
  
     eipc_df = get_dataframe_by_file_and_sheet(
         all_dataframes=result["dataframes"],
@@ -6678,38 +6408,38 @@ def annotate_material_with_schedule_and_eipc_from_store(
         sheet_name_substring=(eipc_sheet_substring or "")
     ).copy()
 
-    s2.columns     = [c.strip() for c in s2.columns]
-    s3.columns     = [c.strip() for c in s3.columns]
+    # s2.columns     = [c.strip() for c in s2.columns]
+    # s3.columns     = [c.strip() for c in s3.columns]
     eipc_df.columns= [c.strip() for c in eipc_df.columns]
 
     # ---------- schedule columns ----------
     # Example MPN (PN) + Part Description + Nomenclature
-    s2_mpn = _find_col(s2, "example", "mpn") or _find_col(s2, "material")
-    s2_desc= _find_col(s2, "part", "description") or _find_col(s2, "description")
-    s2_nom = _find_col(s2, "nomenclature") or _find_col(s2, "description")
+    # s2_mpn = _find_col(s2, "example", "mpn") or _find_col(s2, "material")
+    # s2_desc= _find_col(s2, "part", "description") or _find_col(s2, "description")
+    # s2_nom = _find_col(s2, "nomenclature") or _find_col(s2, "description")
  
-    s3_mpn = _find_col(s3, "example", "mpn") or _find_col(s3, "material")
-    s3_desc= _find_col(s3, "part", "description") or _find_col(s3, "description")
-    s3_nom = _find_col(s3, "nomenclature") or _find_col(s3, "description")
+    # s3_mpn = _find_col(s3, "example", "mpn") or _find_col(s3, "material")
+    # s3_desc= _find_col(s3, "part", "description") or _find_col(s3, "description")
+    # s3_nom = _find_col(s3, "nomenclature") or _find_col(s3, "description")
     
     # print("s2_mpn, s2_desc, s2_nom, s3_mpn, s3_desc, s3_nom: ", s2_mpn, s2_desc, s2_nom, s3_mpn, s3_desc, s3_nom)
-    if not all([s2_mpn, s2_desc, s2_nom, s3_mpn, s3_desc, s3_nom]):
-        raise ValueError("Schedules must have Example MPN, Part Description, and Nomenclature.")
+    # if not all([s2_mpn, s2_desc, s2_nom, s3_mpn, s3_desc, s3_nom]):
+    #     raise ValueError("Schedules must have Example MPN, Part Description, and Nomenclature.")
  
     # Normalize schedule keys
-    s2["_mpn_norm"]  = _norm_series(s2[s2_mpn])
-    s2["_desc_norm"] = _norm_series(s2[s2_desc])
+    # s2["_mpn_norm"]  = _norm_series(s2[s2_mpn])
+    # s2["_desc_norm"] = _norm_series(s2[s2_desc])
  
-    s3["_mpn_norm"]  = _norm_series(s3[s3_mpn])
-    s3["_desc_norm"] = _norm_series(s3[s3_desc])
+    # s3["_mpn_norm"]  = _norm_series(s3[s3_mpn])
+    # s3["_desc_norm"] = _norm_series(s3[s3_desc])
  
     # ---------- build mappings ----------
     # PN → Nomenclature
-    map_s2_pn = dict(zip(s2["_mpn_norm"], s2[s2_nom]))
-    map_s3_pn = dict(zip(s3["_mpn_norm"], s3[s3_nom]))
-    # Description → Nomenclature
-    map_s2_desc = dict(zip(s2["_desc_norm"], s2[s2_nom]))
-    map_s3_desc = dict(zip(s3["_desc_norm"], s3[s3_nom]))
+    # map_s2_pn = dict(zip(s2["_mpn_norm"], s2[s2_nom]))
+    # map_s3_pn = dict(zip(s3["_mpn_norm"], s3[s3_nom]))
+    # # Description → Nomenclature
+    # map_s2_desc = dict(zip(s2["_desc_norm"], s2[s2_nom]))
+    # map_s3_desc = dict(zip(s3["_desc_norm"], s3[s3_nom]))
 
     # ---------- EIPC mapping (by PN) ----------
     fig_col = _find_col(eipc_df, "figure")
@@ -6720,8 +6450,8 @@ def annotate_material_with_schedule_and_eipc_from_store(
     eipc_df["_pn_norm"] = _norm_series(eipc_df[pn_col])
 
     # --- Load dataframes from your store
-    if pipeline_type == "material":
-        annotate_df = pd.read_excel("final_summary_material.xlsx")
+    if pipeline_type in ['material', 'vendor']:
+        annotate_df = pd.read_excel(f"{material_file_key}.xlsx")
   
         # ---------- normalize headers ----------
         annotate_df.columns = [c.strip() for c in annotate_df.columns]
@@ -6745,25 +6475,26 @@ def annotate_material_with_schedule_and_eipc_from_store(
  
  
         # ---------- apply PN match first ----------
-        nom_s2_by_pn = annotate_df["_material_norm"].map(map_s2_pn)
-        nom_s3_by_pn = annotate_df["_material_norm"].map(map_s3_pn)
+        # nom_s2_by_pn = annotate_df["_material_norm"].map(map_s2_pn)
+        # nom_s3_by_pn = annotate_df["_material_norm"].map(map_s3_pn)
     
-        # ---------- fallback: keywords vs Part Description ----------
-        nom_s2_by_kw = annotate_df["_spk_norm"].map(map_s2_desc)
-        nom_s3_by_kw = annotate_df["_spk_norm"].map(map_s3_desc)
+        # # ---------- fallback: keywords vs Part Description ----------
+        # nom_s2_by_kw = annotate_df["_spk_norm"].map(map_s2_desc)
+        # nom_s3_by_kw = annotate_df["_spk_norm"].map(map_s3_desc)
     
-        # Priority: PN S2 → PN S3 → KW S2 → KW S3
-        annotate_df["LRU Schedule Name"] = np.select(
-            [
-                nom_s2_by_pn.notna(),
-                nom_s2_by_kw.notna(),
-            ],
-            [
-                nom_s2_by_pn.astype(str) + " / Schedule 2",
-                nom_s2_by_kw.astype(str) + " / Schedule 2",
-            ],
-            default=pd.NA,
-        )
+        # # Priority: PN S2 → PN S3 → KW S2 → KW S3
+        # annotate_df["LRU Schedule Name"] = np.select(
+        #     [
+        #         nom_s2_by_pn.notna(),
+        #         nom_s2_by_kw.notna(),
+        #     ],
+        #     [
+        #         nom_s2_by_pn.astype(str) + " / Schedule 2",
+        #         nom_s2_by_kw.astype(str) + " / Schedule 2",
+        #     ],
+        #     default=pd.NA,
+        # )
+        annotate_df["LRU Schedule Name"] = pd.NA
   
         tmp = annotate_df[["_material_norm"]].merge(
             eipc_df[["_pn_norm", fig_col]],
@@ -6789,7 +6520,7 @@ def annotate_material_with_schedule_and_eipc_from_store(
     
     else:
         
-        annotate_df = pd.read_excel("final_summary_repair.xlsx")
+        annotate_df = pd.read_excel(f"{material_file_key}.xlsx")
   
         # ---------- normalize headers ----------
         annotate_df.columns = [c.strip() for c in annotate_df.columns]
@@ -6815,25 +6546,26 @@ def annotate_material_with_schedule_and_eipc_from_store(
  
  
         # ---------- apply PN match first ----------
-        nom_s2_by_pn = annotate_df["_inspected_pn_norm"].map(map_s2_pn)
-        nom_s3_by_pn = annotate_df["_inspected_pn_norm"].map(map_s3_pn)
+        # nom_s2_by_pn = annotate_df["_inspected_pn_norm"].map(map_s2_pn)
+        # nom_s3_by_pn = annotate_df["_inspected_pn_norm"].map(map_s3_pn)
     
-        # ---------- fallback: keywords vs Part Description ----------
-        nom_s2_by_kw = annotate_df["_spk_norm"].map(map_s2_desc)
-        nom_s3_by_kw = annotate_df["_spk_norm"].map(map_s3_desc)
+        # # ---------- fallback: keywords vs Part Description ----------
+        # nom_s2_by_kw = annotate_df["_spk_norm"].map(map_s2_desc)
+        # nom_s3_by_kw = annotate_df["_spk_norm"].map(map_s3_desc)
     
         # Priority: PN S2 → PN S3 → KW S2 → KW S3
-        annotate_df["LRU Schedule Name"] = np.select(
-            [
-                nom_s3_by_pn.notna(),
-                nom_s3_by_kw.notna(),
-            ],
-            [
-                nom_s3_by_pn.astype(str) + " / Schedule 3",
-                nom_s3_by_kw.astype(str) + " / Schedule 3",
-            ],
-            default=pd.NA,
-        )
+        # annotate_df["LRU Schedule Name"] = np.select(
+        #     [
+        #         nom_s3_by_pn.notna(),
+        #         nom_s3_by_kw.notna(),
+        #     ],
+        #     [
+        #         nom_s3_by_pn.astype(str) + " / Schedule 3",
+        #         nom_s3_by_kw.astype(str) + " / Schedule 3",
+        #     ],
+        #     default=pd.NA,
+        # )
+        annotate_df["LRU Schedule Name"] = pd.NA
   
         tmp = annotate_df[["_inspected_pn_norm"]].merge(
             eipc_df[["_pn_norm", fig_col]],
@@ -6962,7 +6694,7 @@ def extract_allowed_harness_codes_from_excel(misc_excel_df):
 def process_harness_repair(
     qec_lru_df_rep: pd.DataFrame,
     misc_excel_df: pd.DataFrame
-) -> pd.DataFrame:
+    ) -> pd.DataFrame:
  
     df = qec_lru_df_rep.copy()
  
@@ -7081,6 +6813,319 @@ def process_harness_material(
     return df
 
 
+def create_scrap_exclusion_sheet(result, output_excel):
+    """
+    Creates scrap exclusion sheets for material, vendor, and repair,
+    and writes them into an Excel file (multiple sheets).
+ 
+    Parameters:
+        result (dict): currently unused
+        output_excel (str): output Excel file path
+    """
+ 
+    try:
+        # =========================
+        # READ INPUT FILES
+        # =========================
+        matl_df = pd.read_excel('matl_apply_blade_inclusion.xlsx')
+        vendor_df = pd.read_excel('vendor_blade_inclusion.xlsx')
+        repair_df = pd.read_excel('repair_apply_blade_inclusion.xlsx')
+ 
+        vendor_col = next((c for c in matl_df.columns if "vendor description" in c), None)
+        cost_cat_col   = next((c for c in matl_df.columns if "cost" in c and "category" in c), None)
+        cfe_cost_cat = {"SCC-MATL-CUSTOMER", "SCC-MATL-CUST-SCRAPREP","SCC-LLP-CUST-SCRAPREP"}
+ 
+        # =========================
+        # MATERIAL SHEET
+        # =========================
+        matl_filtered = matl_df[matl_df['scrap_exclusion'] == 'Yes'].copy()
+
+        # =========================
+        # CFE LOGIC OVERRIDE
+        # =========================
+        if 'bucket' in matl_filtered.columns:
+            # cfe_mask = matl_filtered['bucket'].str.upper() == 'CFE'
+            cfe_mask = matl_filtered[cost_cat_col].astype(str).str.upper().isin(cfe_cost_cat)
+
+            # Keep only CFE rows where vendor_description contains 'avianca'
+            avianca_mask = is_united_airlines(matl_filtered[vendor_col])#.str.contains('avianca', case=False, na=False)
+            # Remove CFE rows that do NOT contain 'avianca'
+            matl_filtered = matl_filtered[~cfe_mask | avianca_mask]
+            # Override total price = handling fee for remaining valid CFE rows
+            valid_cfe_mask = (matl_filtered['bucket'].str.upper() == 'CFE')
+            matl_filtered.loc[valid_cfe_mask, 'total_price'] = matl_filtered.loc[valid_cfe_mask, 'handling_fee']
+ 
+        matl_output = pd.DataFrame({
+            'ATA Chapter Code': matl_filtered.get('ata chapter'),
+            'Part Number': matl_filtered.get('material'),
+            'Part Description': matl_filtered.get('description'),
+            'QPE': matl_filtered.get('total_qpe'),
+            '% Material Included under Exclusion Table': matl_filtered.get('scrap_cap'),
+            'Qty Material Included under Exclusion Table': matl_filtered.get('allowed_quantity'),
+            'Total Qty Replaced': matl_filtered.get('total_scrap_quantity'),
+            'Material Type Qty New': matl_filtered.get('target quantity'),
+            'Unit Price CLP$': matl_filtered.get('matl_clp_lookup'),
+            'Handling Fee Price': matl_filtered.get('handling_fee'),
+            'Total Price': matl_filtered.get('total_price'),
+            'Included Price': matl_filtered.get('included_price'),
+            'Excluded [O&A] Price': matl_filtered.get('excluded_price')
+        })
+ 
+        # Sum of Price
+        matl_output['Sum of Price'] = (
+            matl_output.groupby('Part Description')['Total Price']
+            .transform('sum')
+        )
+        
+        # Avoid division errors
+        matl_output['Total Qty Replaced'] = matl_output['Total Qty Replaced'].replace(0, np.nan)
+        
+        matl_output['Included Price'] = np.where(
+            matl_output['Total Qty Replaced'] > matl_output['Qty Material Included under Exclusion Table'],
+            (matl_output['Qty Material Included under Exclusion Table'] / matl_output['Total Qty Replaced']) * matl_output['Sum of Price'],
+            matl_output['Sum of Price']
+        )
+        
+        matl_output['Included Price'] = matl_output['Included Price'].fillna(0)
+        
+        matl_output['Excluded [O&A] Price'] = (
+            matl_output['Sum of Price'] - matl_output['Included Price']
+        )
+ 
+        matl_output = matl_output[
+            [
+                'ATA Chapter Code',
+                'Part Number',
+                'Part Description',
+                'QPE',
+                '% Material Included under Exclusion Table',
+                'Qty Material Included under Exclusion Table',
+                'Total Qty Replaced',
+                'Material Type Qty New',
+                'Unit Price CLP$',
+                'Handling Fee Price',
+                'Total Price',
+                'Sum of Price',
+                'Included Price',
+                'Excluded [O&A] Price'
+            ]
+        ]
+ 
+        # =========================
+        # REPAIR SHEET (FINALIZED)
+        # =========================
+        repair_filtered = repair_df[repair_df['scrap_exclusion'] == 'Yes'].copy()
+ 
+        repair_output = pd.DataFrame({
+            'ATA Chapter Code': repair_filtered.get('ata chapter'),
+            'Part Number': repair_filtered.get('inspected part no.'),
+            'Part Description': repair_filtered.get('csn description'),
+            'QPE': repair_filtered.get('total_qpe'),
+            '% Repair Included under Exclusion Table': repair_filtered.get('scrap_cap'),
+            'Qty Repair Included under Exclusion Table': repair_filtered.get('allowed_quantity'),
+            'Total Qty Repaired': repair_filtered.get('total_scrap_quantity'),
+            'Repair Price': repair_filtered.get('extended_price_final'),
+            'Discount': repair_filtered.get('discount'),
+            'Included Price': repair_filtered.get('included_price'),
+            'Excluded [O&A] Price': repair_filtered.get('excluded_price'),
+            'PO/Repair Tag': "",  # as requested
+            'Repair Code / Service Level': repair_filtered.get('repair code group & code'),
+            'Price From': repair_filtered.get('price from')
+        })
+ 
+        # Compute Total Price = Repair Price - Discount
+        repair_output['Total Price'] = (
+            repair_output['Repair Price'].fillna(0) -
+            repair_output['Discount'].fillna(0)
+        )
+ 
+        # Sum of Price (grouped by Part Description)
+        repair_output['Sum of Price'] = (
+            repair_output.groupby('Part Description')['Total Price']
+            .transform('sum')
+        )
+ 
+        # Reorder columns
+        repair_output = repair_output[
+            [
+                'ATA Chapter Code',
+                'Part Number',
+                'Part Description',
+                'QPE',
+                '% Repair Included under Exclusion Table',
+                'Qty Repair Included under Exclusion Table',
+                'Total Qty Repaired',
+                'Repair Price',
+                'Discount',
+                'Total Price',
+                'Sum of Price',
+                'Included Price',
+                'Excluded [O&A] Price',
+                'PO/Repair Tag',
+                'Repair Code / Service Level',
+                'Price From'
+            ]
+        ]
+ 
+        # =========================
+        # VENDOR SHEET (placeholder)
+        # =========================
+        vendor_filtered = vendor_df[vendor_df['scrap_exclusion'] == 'Yes'].copy()
+        vendor_output = vendor_filtered.copy()
+ 
+        # =========================
+        # WRITE TO EXCEL
+        # =========================
+        matl_output.to_excel("scrap_table_matl.xlsx", index = False)
+        repair_output.to_excel("scrap_table_repair.xlsx", index = False)
+        # with pd.ExcelWriter(output_excel, engine='openpyxl') as writer:
+        #     matl_output.to_excel(writer, sheet_name='Material Scrap Exclusion', index=False)
+        #     repair_output.to_excel(writer, sheet_name='Repair Scrap Exclusion', index=False)
+        #     vendor_output.to_excel(writer, sheet_name='Vendor Scrap Exclusion', index=False)
+ 
+        print(f"Scrap exclusion sheets created successfully: {output_excel}")
+
+        scrap_mat_df = pd.read_excel("scrap_table_matl.xlsx")
+        scrap_rep_df = pd.read_excel("scrap_table_repair.xlsx")
+        
+        scrap_mat_sum = scrap_mat_df["Excluded [O&A] Price"].sum()
+        scrap_rep_sum = scrap_rep_df["Excluded [O&A] Price"].sum()
+
+        # print(scrap_mat_sum)
+        # print(scrap_rep_sum)
+        
+        if not scrap_mat_sum:
+            scrap_mat_sum = 0
+        
+        if not scrap_rep_sum:
+            scrap_rep_sum = 0
+
+        return scrap_mat_sum, scrap_rep_sum
+ 
+    except Exception as e:
+        print(f"Error while creating scrap exclusion sheet: {str(e)}")
+
+
+
+def create_contract_pricing_terms_file(result, ffp_price, ffp_year, output_path="contract_pricing_terms_sheet.xlsx"):
+    ffp_year = str(ffp_year)
+ 
+    # =========================
+    # BASE DATA
+    # =========================
+    bucket = [
+        "Fixed Price Labor",
+        "O&A Labor",
+        "New Parts (non-LLP)",
+        "New Parts (LLP)",
+        "Rotable Exchange",
+        "Customer Furnished Equipment",
+        "Component Repairs",
+        "Accessory and QEC Repairs",
+        "Other Sub-contracted Services",
+        "Test Cell Usage Fees",
+        "Used Serviceable LLP parts",
+        "Used Serviceable non-LLP parts",
+        "Transportation"
+    ]
+ 
+    material_type = [
+        "Labor", "Labor", "New", "LLP New", "Rotable", "CFE",
+        "CRD", "CRD", "PO", "Test", "Used", "LLP Used", "Transport"
+    ]
+ 
+    guideline = [
+        "Per FPLS", "$ per Hour", "CLP", "CLP", "Incl in Rep price",
+        "HF % of CLP or PO", "Engine CRD", "Accy CRD", "Vendor invoice",
+        "", "X% of Rem. Cycles", "X% of CLP or PO", ""
+    ]
+ 
+    df = pd.DataFrame({
+        "Bucket": bucket,
+        "Material Type": material_type,
+        "Guideline": guideline,
+        "Amount": [None] * len(bucket),
+        "Discount %": [None] * len(bucket),
+        "Handling Fee %": [None] * len(bucket),
+        "Handling Fee cap per part": [None] * len(bucket),
+        "Handling Fee cap per set": [None] * len(bucket)
+    })
+ 
+    # =========================
+    # 1. FIXED PRICE LABOR
+    # =========================
+    df.loc[df["Bucket"] == "Fixed Price Labor", "Amount"] = ffp_price
+ 
+    # =========================
+    # 2. O&A LABOR ($/Hour)
+    # =========================
+    try:
+        labor_df = get_dataframe_by_file_and_sheet(
+            all_dataframes=result["dataframes"],
+            file_key="contract",
+            sheet_name_substring="labor price"
+        )
+        labor_df.columns = labor_df.columns.astype(str).str.strip()
+ 
+        # Normalize column names
+        labor_df.columns = labor_df.columns.str.strip()
+ 
+        # Find row containing "Labor" in component column
+        component_col = [col for col in labor_df.columns if "component" in col.lower()][0]
+        print(component_col)
+ 
+        labor_row = labor_df[
+            labor_df[component_col].astype(str).str.lower().str.contains("labor")
+        ]
+        print(labor_row)
+ 
+        if not labor_row.empty and ffp_year in labor_df.columns:
+            labor_value = labor_row.iloc[0][ffp_year]
+            df.loc[df["Bucket"] == "O&A Labor", "Amount"] = labor_value
+ 
+    except Exception as e:
+        print(f"[WARN] Unable to fetch O&A Labor: {e}")
+ 
+    # =========================
+    # 3. TEST CELL USAGE FEES
+    # =========================
+    try:
+        test_df = get_dataframe_by_file_and_sheet(
+            all_dataframes=result["dataframes"],
+            file_key="contract",
+            sheet_name_substring="Test Cell Usage Price"
+        )
+
+        test_df.columns = test_df.columns.astype(str).str.strip()
+ 
+        test_df.columns = test_df.columns.str.strip()
+ 
+        # Find row containing "Test"
+        first_col = [col for col in test_df.columns if "component" in col.lower()][0]
+        print(first_col)
+ 
+        test_row = test_df[
+            test_df[first_col].astype(str).str.lower().str.contains("test")
+        ]
+        print(test_row)
+ 
+        if not test_row.empty and ffp_year in test_df.columns:
+            test_value = test_row.iloc[0][ffp_year]
+            df.loc[df["Bucket"] == "Test Cell Usage Fees", "Amount"] = test_value
+ 
+    except Exception as e:
+        print(f"[WARN] Unable to fetch Test Cell Usage Fees: {e}")
+ 
+    # =========================
+    # WRITE TO EXCEL
+    # =========================
+    df.to_excel(output_path, index=False)
+ 
+    print(f"[INFO] ✅ Contract Pricing Terms file created: {output_path}")
+ 
+    return output_path
+
+
 
 def create_qec_lru(result: dict, output_excel: str):
     # ---------- helpers ----------
@@ -7137,8 +7182,23 @@ def create_qec_lru(result: dict, output_excel: str):
         eipc_sheet_substring="",
         pipeline_type = "repair"
     )
+
+    # ---------- build base df ----------
+    updated_vend = annotate_material_with_schedule_and_eipc_from_store(
+        result=result,
+        material_file_key="final_summary_vendor",
+        material_sheet_substring="",
+        contract_file_key="contract",
+        schedule2_substring="Schedule_2 parts",
+        schedule3_substring="Schedule_3 parts",
+        eipc_file_key="eipc",
+        eipc_sheet_substring="",
+        pipeline_type = "vendor"
+    )
+
     final_matl_df = create_module_columns(updated_mat).copy()
     final_rep_df = create_module_columns(updated_rep).copy()
+    final_vend_df = create_module_columns(updated_vend).copy()
  
     final_matl_df.to_excel("revised_final_summary_material.xlsx")
     final_matl_df = pd.read_excel("revised_final_summary_material.xlsx")
@@ -7149,39 +7209,44 @@ def create_qec_lru(result: dict, output_excel: str):
     final_rep_df = pd.read_excel("revised_final_summary_repair.xlsx")
     final_rep_df.drop_duplicates(inplace=True)    
  
+    final_vend_df.to_excel("revised_final_summary_vendor.xlsx")
+    final_vend_df = pd.read_excel("revised_final_summary_vendor.xlsx")
+    final_vend_df.drop_duplicates(inplace=True)     
+ 
     qec_lru_df = final_matl_df.copy()
     qec_lru_df_rep = final_rep_df.copy()
+    qec_lru_df_vend = final_vend_df.copy()
     
-    # Step 1: Repair processing
-    misc_excel_df = get_dataframe_by_file_and_sheet(result["dataframes"], "contract", "misc excl")
-    misc_excel_df.columns = [col.strip().lower() for col in misc_excel_df.columns]
-    print("misc excel col",misc_excel_df.columns)
+    # # Step 1: Repair processing
+    # misc_excel_df = get_dataframe_by_file_and_sheet(result["dataframes"], "contract", "misc excl")
+    # misc_excel_df.columns = [col.strip().lower() for col in misc_excel_df.columns]
+    # print("misc excel col",misc_excel_df.columns)
     
-    print("misc exclusion",misc_excel_df)
-    
-    
+    # print("misc exclusion",misc_excel_df)
     
     
-    harness_repair_df = process_harness_repair(qec_lru_df_rep,misc_excel_df)
     
-    # Step 2: Material processing (dependent on repair)
-    harness_material_df = process_harness_material(
-        qec_lru_df,
-        harness_repair_df,
-        misc_excel_df
-    )
     
-    # Save Harness Repair Data
-    harness_repair_df.to_excel(
-        "harness_repair_data.xlsx",
-        index=False
-    )
+    # # harness_repair_df = process_harness_repair(qec_lru_df_rep,misc_excel_df)
     
-    # Save Harness Material Data
-    harness_material_df.to_excel(
-        "harness_material_data.xlsx",
-        index=False
-    )
+    # # Step 2: Material processing (dependent on repair)
+    # # harness_material_df = process_harness_material(
+    # #     qec_lru_df,
+    # #     harness_repair_df,
+    # #     misc_excel_df
+    # # )
+    
+    # # Save Harness Repair Data
+    # # harness_repair_df.to_excel(
+    # #     "harness_repair_data.xlsx",
+    # #     index=False
+    # # )
+    
+    # # Save Harness Material Data
+    # harness_material_df.to_excel(
+    #     "harness_material_data.xlsx",
+    #     index=False
+    # )
     
     
     qec_lru_df.loc[qec_lru_df['pn_clp_lookup'].isna(), 'matl_clp_lookup'] = qec_lru_df['matl_clp_lookup']
@@ -7207,203 +7272,230 @@ def create_qec_lru(result: dict, output_excel: str):
     else:
         qec_lru_df_rep["Status"] = None
  
+    
+    qec_lru_df_vend.loc[qec_lru_df_vend['pn_clp_lookup'].isna(), 'matl_clp_lookup'] = qec_lru_df_vend['matl_clp_lookup']
+    # Status from "cost category"
+    if "cost category" in qec_lru_df_vend.columns:
+        qec_lru_df_vend["Status"] = (
+            qec_lru_df_vend["cost category"].astype(str).apply(
+                lambda x: "NEW" if any(tag in x for tag in ["SCC-CONSUMABLE-AERO", "SCC-CONSUMABLE-NON-AERO"])
+                else (re.search(r"(?i)\b(NEW|USED)\b", x).group(1).upper() if re.search(r"(?i)\b(NEW|USED)\b", x) else None)
+            )
+        )
+    else:
+        qec_lru_df_vend["Status"] = None
+ 
     # Keep only LRU/QEC inclusions
     if "remarks" in qec_lru_df.columns:
-        qec_lru_df = qec_lru_df[qec_lru_df["remarks"].astype(str).eq("ACC/LRU Normal Inclusion")].copy()
+        qec_lru_df = qec_lru_df[qec_lru_df["remarks"].astype(str).isin(["ACC/LRU Normal Exclusion", "Exclusion as QEC"])].copy()
+        qec_lru_df.to_excel("qec_lru_df.xlsx", index = False)
  
     # Keep only LRU/QEC inclusions
     if "remarks" in qec_lru_df_rep.columns:
-        qec_lru_df_rep = qec_lru_df_rep[qec_lru_df_rep["remarks"].astype(str).eq("ACC/LRU Normal Inclusion")].copy()
+        qec_lru_df_rep = qec_lru_df_rep[qec_lru_df_rep["remarks"].isin(["ACC/LRU Normal Exclusion", "Exclusion as QEC"])].copy()
  
-    # Require non-blank LRU schedule name if present
-    lru_sched_col = _pick_col(qec_lru_df.columns, "lru", "schedule", "name")
-    if lru_sched_col:
-        qec_lru_df = qec_lru_df[
-            qec_lru_df[lru_sched_col].astype(str).str.strip().ne("") & qec_lru_df[lru_sched_col].notna()
-        ].copy()
+    # Keep only LRU/QEC inclusions
+    if "remarks" in qec_lru_df_vend.columns:
+        qec_lru_df_vend = qec_lru_df_vend[qec_lru_df_vend["remarks"].astype(str).isin(["ACC/LRU Normal Exclusion", "Exclusion as QEC"])].copy()
+        qec_lru_df_vend.to_excel("qec_lru_df_vend.xlsx", index = False)
  
-    # Require non-blank LRU schedule name if present
-    lru_sched_col2 = _pick_col(qec_lru_df_rep.columns, "lru", "schedule", "name")
-    if lru_sched_col2:
-        qec_lru_df_rep = qec_lru_df_rep[
-            qec_lru_df_rep[lru_sched_col2].astype(str).str.strip().ne("") & qec_lru_df_rep[lru_sched_col2].notna()
-        ].copy()
+    # # Require non-blank LRU schedule name if present
+    # lru_sched_col = _pick_col(qec_lru_df.columns, "lru", "schedule", "name")
+    # if lru_sched_col:
+    #     qec_lru_df = qec_lru_df[
+    #         qec_lru_df[lru_sched_col].astype(str).str.strip().ne("") & qec_lru_df[lru_sched_col].notna()
+    #     ].copy()
  
-    # ---------- load schedules ----------
-    s2_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"], file_key="contract", sheet_name_substring="schedule_2 parts"
-    ).copy()
-    s3_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"], file_key="contract", sheet_name_substring="schedule_3 parts"
-    ).copy()
+    # # Require non-blank LRU schedule name if present
+    # lru_sched_col2 = _pick_col(qec_lru_df_rep.columns, "lru", "schedule", "name")
+    # if lru_sched_col2:
+    #     qec_lru_df_rep = qec_lru_df_rep[
+    #         qec_lru_df_rep[lru_sched_col2].astype(str).str.strip().ne("") & qec_lru_df_rep[lru_sched_col2].notna()
+    #     ].copy()
  
-    # Detect columns
-    s2_mpn_col  = _pick_col(s2_df.columns, "example", "mpn")
-    s3_mpn_col  = _pick_col(s3_df.columns, "example", "mpn")
-    s2_desc_col = (_pick_col(s2_df.columns, "part", "description"))
+    # # ---------- load schedules ----------
+    # s2_df = get_dataframe_by_file_and_sheet(
+    #     all_dataframes=result["dataframes"], file_key="contract", sheet_name_substring="schedule_2 parts"
+    # ).copy()
+    # s3_df = get_dataframe_by_file_and_sheet(
+    #     all_dataframes=result["dataframes"], file_key="contract", sheet_name_substring="schedule_3 parts"
+    # ).copy()
  
-    s3_desc_col = (_pick_col(s3_df.columns, "part", "description"))
+    # # Detect columns
+    # s2_mpn_col  = _pick_col(s2_df.columns, "example", "mpn")
+    # s3_mpn_col  = _pick_col(s3_df.columns, "example", "mpn")
+    # s2_desc_col = (_pick_col(s2_df.columns, "part", "description"))
  
-    # Guard: if a schedule column is missing, create benign placeholders
-    if not s2_mpn_col: s2_df[s2_mpn_col := "_missing_mpn_"] = []
-    if not s3_mpn_col: s3_df[s3_mpn_col := "_missing_mpn_"] = []
-    if not s2_desc_col: s2_df[s2_desc_col := "_missing_desc_"] = ""
-    if not s3_desc_col: s3_df[s3_desc_col := "_missing_desc_"] = ""
+    # s3_desc_col = (_pick_col(s3_df.columns, "part", "description"))
+ 
+    # # Guard: if a schedule column is missing, create benign placeholders
+    # if not s2_mpn_col: s2_df[s2_mpn_col := "_missing_mpn_"] = []
+    # if not s3_mpn_col: s3_df[s3_mpn_col := "_missing_mpn_"] = []
+    # if not s2_desc_col: s2_df[s2_desc_col := "_missing_desc_"] = ""
+    # if not s3_desc_col: s3_df[s3_desc_col := "_missing_desc_"] = ""
  
     # Normalize keys/descriptions
     qec_lru_df["_pn_norm"] = _norm_txt(qec_lru_df.get("material", pd.Series("", index=qec_lru_df.index)))
+    qec_lru_df_vend["_pn_norm"] = _norm_txt(qec_lru_df_vend.get("material", pd.Series("", index=qec_lru_df_vend.index)))
     qec_lru_df_rep["_pn_norm"] = _norm_txt(qec_lru_df_rep.get("inspected part no", pd.Series("", index=qec_lru_df_rep.index)))
  
-    s2_df["_mpn_norm"]     = _norm_txt(s2_df[s2_mpn_col])
-    s3_df["_mpn_norm"]     = _norm_txt(s3_df[s3_mpn_col])
-    s2_df["_desc_norm"]    = _norm_txt(s2_df[s2_desc_col])
-    s3_df["_desc_norm"]    = _norm_txt(s3_df[s3_desc_col])
+    # s2_df["_mpn_norm"]     = _norm_txt(s2_df[s2_mpn_col])
+    # s3_df["_mpn_norm"]     = _norm_txt(s3_df[s3_mpn_col])
+    # s2_df["_desc_norm"]    = _norm_txt(s2_df[s2_desc_col])
+    # s3_df["_desc_norm"]    = _norm_txt(s3_df[s3_desc_col])
  
     # ---------- Step 1: PN "join" (via normalized membership) ----------
     qec_lru_df["Part_of_Schedule"] = ""
-    pn_hit_s2 = qec_lru_df["_pn_norm"].isin(set(s2_df["_mpn_norm"].dropna()))
-    pn_hit_s3 = qec_lru_df["_pn_norm"].isin(set(s3_df["_mpn_norm"].dropna()))
+    qec_lru_df_vend["Part_of_Schedule"] = ""
+    # pn_hit_s2 = qec_lru_df["_pn_norm"].isin(set(s2_df["_mpn_norm"].dropna()))
+    # pn_hit_s3 = qec_lru_df["_pn_norm"].isin(set(s3_df["_mpn_norm"].dropna()))
  
     qec_lru_df_rep["Part_of_Schedule"] = ""
-    pn_hit_s2_ = qec_lru_df_rep["_pn_norm"].isin(set(s2_df["_mpn_norm"].dropna()))
-    pn_hit_s3_ = qec_lru_df_rep["_pn_norm"].isin(set(s3_df["_mpn_norm"].dropna()))
+    # pn_hit_s2_ = qec_lru_df_rep["_pn_norm"].isin(set(s2_df["_mpn_norm"].dropna()))
+    # pn_hit_s3_ = qec_lru_df_rep["_pn_norm"].isin(set(s3_df["_mpn_norm"].dropna()))
  
     # Prefer Schedule_2 when both match
-    qec_lru_df.loc[pn_hit_s2, "Part_of_Schedule"] = "Schedule_2"
-    qec_lru_df.loc[~pn_hit_s2 & pn_hit_s3, "Part_of_Schedule"] = "Schedule_3"
+    # qec_lru_df.loc[pn_hit_s2, "Part_of_Schedule"] = "Schedule_2"
+    # qec_lru_df.loc[~pn_hit_s2 & pn_hit_s3, "Part_of_Schedule"] = "Schedule_3"
  
     # Prefer Schedule_2 when both match
-    qec_lru_df_rep.loc[pn_hit_s2_, "Part_of_Schedule"] = "Schedule_2"
-    qec_lru_df_rep.loc[~pn_hit_s2_ & pn_hit_s3_, "Part_of_Schedule"] = "Schedule_3"
+    # qec_lru_df_rep.loc[pn_hit_s2_, "Part_of_Schedule"] = "Schedule_2"
+    # qec_lru_df_rep.loc[~pn_hit_s2_ & pn_hit_s3_, "Part_of_Schedule"] = "Schedule_3"
  
     # ---------- Step 3 & 4: Keyword path for PN-unmatched ----------
-    kw_col = _pick_col(qec_lru_df.columns, "genpact", "part", "keyword")  # "Genpact_Part_Keywords"
+    # kw_col = _pick_col(qec_lru_df.columns, "genpact", "part", "keyword")  # "Genpact_Part_Keywords"
  
-    # ---------- Step 3 & 4: Keyword path for PN-unmatched ----------
-    kw_col_ = _pick_col(qec_lru_df_rep.columns, "genpact", "part", "keyword")  # "Genpact_Part_Keywords"
+    # # ---------- Step 3 & 4: Keyword path for PN-unmatched ----------
+    # kw_col_ = _pick_col(qec_lru_df_rep.columns, "genpact", "part", "keyword")  # "Genpact_Part_Keywords"
  
-    if kw_col:
-        # Drop rows whose keyword has exactly 1 word (your "lastly" rule)
-        word_count = (qec_lru_df[kw_col].fillna("").astype(str).str.findall(r"\w+").str.len())
-        qec_lru_df = qec_lru_df[word_count.ne(1)].copy()
+    # if kw_col:
+    #     # Drop rows whose keyword has exactly 1 word (your "lastly" rule)
+    #     word_count = (qec_lru_df[kw_col].fillna("").astype(str).str.findall(r"\w+").str.len())
+    #     qec_lru_df = qec_lru_df[word_count.ne(1)].copy()
  
-        need_kw = qec_lru_df["Part_of_Schedule"].eq("")
-        sub = qec_lru_df.loc[need_kw, [kw_col]].copy()
-        sub["_kw_norm"] = _norm_txt(sub[kw_col])
+    #     need_kw = qec_lru_df["Part_of_Schedule"].eq("")
+    #     sub = qec_lru_df.loc[need_kw, [kw_col]].copy()
+    #     sub["_kw_norm"] = _norm_txt(sub[kw_col])
  
-        unique_kws = [k for k in sub["_kw_norm"].dropna().unique().tolist() if k]
-        kw_to_s2, kw_to_s3 = {}, {}
+    #     unique_kws = [k for k in sub["_kw_norm"].dropna().unique().tolist() if k]
+    #     kw_to_s2, kw_to_s3 = {}, {}
  
-        for kw in unique_kws:
-            pat = _anyorder_pattern(kw)
-            if pat is None:
-                kw_to_s2[kw] = False
-                kw_to_s3[kw] = False
-                continue
-            kw_to_s2[kw] = s2_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
-            kw_to_s3[kw] = s3_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
+    #     for kw in unique_kws:
+    #         pat = _anyorder_pattern(kw)
+    #         if pat is None:
+    #             kw_to_s2[kw] = False
+    #             kw_to_s3[kw] = False
+    #             continue
+    #         kw_to_s2[kw] = s2_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
+    #         kw_to_s3[kw] = s3_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
  
-        # Assign schedule by keyword (prefer Schedule_2 if both)
-        for idx, row in sub.iterrows():
-            kw = row.get("_kw_norm", "")
-            if not kw:
-                continue
-            s2hit = kw_to_s2.get(kw, False)
-            s3hit = kw_to_s3.get(kw, False)
-            if s2hit:
-                qec_lru_df.at[idx, "Part_of_Schedule"] = "Schedule_2"
-            elif s3hit:
-                qec_lru_df.at[idx, "Part_of_Schedule"] = "Schedule_3"
-            # else: remains blank (no schedule by keyword)
+    #     # Assign schedule by keyword (prefer Schedule_2 if both)
+    #     for idx, row in sub.iterrows():
+    #         kw = row.get("_kw_norm", "")
+    #         if not kw:
+    #             continue
+    #         s2hit = kw_to_s2.get(kw, False)
+    #         s3hit = kw_to_s3.get(kw, False)
+    #         if s2hit:
+    #             qec_lru_df.at[idx, "Part_of_Schedule"] = "Schedule_2"
+    #         elif s3hit:
+    #             qec_lru_df.at[idx, "Part_of_Schedule"] = "Schedule_3"
+    #         # else: remains blank (no schedule by keyword)
  
    
-    if kw_col_:
-        # Drop rows whose keyword has exactly 1 word (your "lastly" rule)
-        word_count = (qec_lru_df_rep[kw_col].fillna("").astype(str).str.findall(r"\w+").str.len())
-        qec_lru_df_rep = qec_lru_df_rep[word_count.ne(1)].copy()
+    # if kw_col_:
+    #     # Drop rows whose keyword has exactly 1 word (your "lastly" rule)
+    #     word_count = (qec_lru_df_rep[kw_col].fillna("").astype(str).str.findall(r"\w+").str.len())
+    #     qec_lru_df_rep = qec_lru_df_rep[word_count.ne(1)].copy()
  
-        need_kw = qec_lru_df_rep["Part_of_Schedule"].eq("")
-        sub = qec_lru_df_rep.loc[need_kw, [kw_col]].copy()
-        sub["_kw_norm"] = _norm_txt(sub[kw_col])
+    #     need_kw = qec_lru_df_rep["Part_of_Schedule"].eq("")
+    #     sub = qec_lru_df_rep.loc[need_kw, [kw_col]].copy()
+    #     sub["_kw_norm"] = _norm_txt(sub[kw_col])
  
-        unique_kws = [k for k in sub["_kw_norm"].dropna().unique().tolist() if k]
-        kw_to_s2_, kw_to_s3_ = {}, {}
+    #     unique_kws = [k for k in sub["_kw_norm"].dropna().unique().tolist() if k]
+    #     kw_to_s2_, kw_to_s3_ = {}, {}
  
-        for kw in unique_kws:
-            pat = _anyorder_pattern(kw)
-            if pat is None:
-                kw_to_s2_[kw] = False
-                kw_to_s3_[kw] = False
-                continue
-            kw_to_s2_[kw] = s2_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
-            kw_to_s3_[kw] = s3_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
+    #     for kw in unique_kws:
+    #         pat = _anyorder_pattern(kw)
+    #         if pat is None:
+    #             kw_to_s2_[kw] = False
+    #             kw_to_s3_[kw] = False
+    #             continue
+    #         kw_to_s2_[kw] = s2_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
+    #         kw_to_s3_[kw] = s3_df["_desc_norm"].str.contains(pat, regex=True, na=False).any()
  
-        # Assign schedule by keyword (prefer Schedule_2 if both)
-        for idx, row in sub.iterrows():
-            kw = row.get("_kw_norm", "")
-            if not kw:
-                continue
-            s2hit = kw_to_s2_.get(kw, False)
-            s3hit = kw_to_s3_.get(kw, False)
-            if s2hit:
-                qec_lru_df_rep.at[idx, "Part_of_Schedule"] = "Schedule_2"
-            elif s3hit:
-                qec_lru_df_rep.at[idx, "Part_of_Schedule"] = "Schedule_3"
-            # else: remains blank (no schedule by keyword)
+    #     # Assign schedule by keyword (prefer Schedule_2 if both)
+    #     for idx, row in sub.iterrows():
+    #         kw = row.get("_kw_norm", "")
+    #         if not kw:
+    #             continue
+    #         s2hit = kw_to_s2_.get(kw, False)
+    #         s3hit = kw_to_s3_.get(kw, False)
+    #         if s2hit:
+    #             qec_lru_df_rep.at[idx, "Part_of_Schedule"] = "Schedule_2"
+    #         elif s3hit:
+    #             qec_lru_df_rep.at[idx, "Part_of_Schedule"] = "Schedule_3"
+    #         # else: remains blank (no schedule by keyword)
  
-    # Keep only rows matched to some schedule
-    final_qec_lru_df = qec_lru_df[qec_lru_df["Part_of_Schedule"].isin(["Schedule_2", "Schedule_3"])].copy()
+    # # Keep only rows matched to some schedule
+    # final_qec_lru_df = qec_lru_df[qec_lru_df["Part_of_Schedule"].isin(["Schedule_2", "Schedule_3"])].copy()
  
-    # Keep only rows matched to some schedule
-    final_qec_lru_df_ = qec_lru_df_rep[qec_lru_df_rep["Part_of_Schedule"].isin(["Schedule_2", "Schedule_3"])].copy()
+    # # Keep only rows matched to some schedule
+    # final_qec_lru_df_ = qec_lru_df_rep[qec_lru_df_rep["Part_of_Schedule"].isin(["Schedule_2", "Schedule_3"])].copy()
     
-    # --- Material ---
-    if not final_qec_lru_df.empty:
-        print("[DEBUG] Scheduled material rows exist. Aligning harness material.")
-        harness_material_aligned = align_columns(
-            harness_material_df,
-            final_qec_lru_df
-        )
-        final_qec_lru_df = pd.concat(
-            [final_qec_lru_df, harness_material_aligned],
-            ignore_index=True
-        )
+    # # --- Material ---
+    # if not final_qec_lru_df.empty:
+    #     print("[DEBUG] Scheduled material rows exist. Aligning harness material.")
+    #     harness_material_aligned = align_columns(
+    #         harness_material_df,
+    #         final_qec_lru_df
+    #     )
+    #     final_qec_lru_df = pd.concat(
+    #         [final_qec_lru_df, harness_material_aligned],
+    #         ignore_index=True
+    #     )
     
-        # Apply schedule flag ONLY when dataframe is not empty
-        final_qec_lru_df["Part_of_Schedule"] = (
-            final_qec_lru_df.get(
-                "Part_of_Schedule",
-                pd.Series(index=final_qec_lru_df.index)
-            ).fillna("HARNESS_MANUAL")
-        )
+    #     # Apply schedule flag ONLY when dataframe is not empty
+    #     final_qec_lru_df["Part_of_Schedule"] = (
+    #         final_qec_lru_df.get(
+    #             "Part_of_Schedule",
+    #             pd.Series(index=final_qec_lru_df.index)
+    #         ).fillna("HARNESS_MANUAL")
+    #     )
     
-    else:
-        print("[DEBUG] No scheduled material rows. Using harness material directly.")
-        final_qec_lru_df = harness_material_df.copy()
+    # else:
+    #     print("[DEBUG] No scheduled material rows. Using harness material directly.")
+    #     final_qec_lru_df = harness_material_df.copy()
     
-    # --- Repair ---
-    if not final_qec_lru_df_.empty:
-        print("[DEBUG] Scheduled repair rows exist. Aligning harness repair.")
-        harness_repair_aligned = align_columns(
-            harness_repair_df,
-            final_qec_lru_df_
-        )
-        final_qec_lru_df_ = pd.concat(
-            [final_qec_lru_df_, harness_repair_aligned],
-            ignore_index=True
-        )
+    # # --- Repair ---
+    # if not final_qec_lru_df_.empty:
+    #     print("[DEBUG] Scheduled repair rows exist. Aligning harness repair.")
+    #     harness_repair_aligned = align_columns(
+    #         harness_repair_df,
+    #         final_qec_lru_df_
+    #     )
+    #     final_qec_lru_df_ = pd.concat(
+    #         [final_qec_lru_df_, harness_repair_aligned],
+    #         ignore_index=True
+    #     )
     
-        # Apply schedule flag ONLY when dataframe is not empty
-        final_qec_lru_df_["Part_of_Schedule"] = (
-            final_qec_lru_df_.get(
-                "Part_of_Schedule",
-                pd.Series(index=final_qec_lru_df_.index)
-            ).fillna("HARNESS_MANUAL")
-        )
+    #     # Apply schedule flag ONLY when dataframe is not empty
+    #     final_qec_lru_df_["Part_of_Schedule"] = (
+    #         final_qec_lru_df_.get(
+    #             "Part_of_Schedule",
+    #             pd.Series(index=final_qec_lru_df_.index)
+    #         ).fillna("HARNESS_MANUAL")
+    #     )
     
-    else:
-        print("[DEBUG] No scheduled repair rows. Using harness repair directly.")
-        final_qec_lru_df_ = harness_repair_df.copy()
+    # else:
+    #     print("[DEBUG] No scheduled repair rows. Using harness repair directly.")
+        # final_qec_lru_df_ = harness_repair_df.copy()
+
+    final_qec_lru_df = qec_lru_df.copy()
+    final_qec_lru_df_vend = qec_lru_df_vend.copy()
+    final_qec_lru_df_vend = apply_handling_fees(result, final_qec_lru_df_vend)
+    final_qec_lru_df_vend.to_excel("final_qec_lru_df_vend_TEST.xlsx", index = False)
+    final_qec_lru_df_ = qec_lru_df_rep.copy()
     
     # final_qec_lru_df["Part_of_Schedule"] = final_qec_lru_df["Part_of_Schedule"].fillna("HARNESS_MANUAL")
     # final_qec_lru_df_["Part_of_Schedule"] = final_qec_lru_df_["Part_of_Schedule"].fillna("HARNESS_MANUAL")
@@ -7438,6 +7530,7 @@ def create_qec_lru(result: dict, output_excel: str):
     
     # New columns
     final_qec_lru_df['Material Type'] = final_qec_lru_df['cost category'].str[4:]
+    final_qec_lru_df_vend['Material Type'] = final_qec_lru_df_vend['cost category'].str[4:]
     
     final_qec_lru_df['remarks'] = final_qec_lru_df.apply(
         lambda row: append_module_to_remarks(
@@ -7470,6 +7563,41 @@ def create_qec_lru(result: dict, output_excel: str):
         'remarks':'Comments',
         'order':'Service Order Equipment / MRB',
     }, inplace=True)
+ 
+
+    final_qec_lru_df_vend['remarks'] = final_qec_lru_df_vend.apply(
+        lambda row: append_module_to_remarks(
+            row['formatted_ata_long'],
+            row['module'],
+            row['remarks']
+        ),
+        axis=1
+    )
+
+    final_qec_lru_df_vend.to_excel("final_qec_lru_df_vend_TEST_4.xlsx", index = False)
+    
+    final_qec_lru_df_vend.rename(columns={
+        'item (sd)': 'Item (SD)',
+        'formatted_ata_long': 'ATA Chapter Code',
+        'material': 'Part Number',
+        'description': 'Part Description',
+        'target quantity': 'Qty',
+        'pn_clp_lookup':'CLP',
+        'matl_clp_lookup': 'Unit Price',
+        'extended_price': 'Extended Price',
+        'discount': 'Discount %',
+        'discount_amount':'Discount $',
+        'handling fee':'Handling Fee %',
+        'handling_fee':'Handling Fee Price',
+        'total_price': 'Excluded [O&A] Total Price',
+        'irc description': 'Replacement Remarks',
+        'remarks':'Comments',
+        'order':'Service Order Equipment / MRB',
+        'purchasing document' : 'Purchasing Document'
+    }, inplace=True)
+
+
+    final_qec_lru_df_vend.to_excel("final_qec_lru_df_vend_TEST_5.xlsx", index = False)
  
     # New columns
     # final_qec_lru_df_['Material Type'] = final_qec_lru_df['cost category'].str[4:]
@@ -7505,11 +7633,16 @@ def create_qec_lru(result: dict, output_excel: str):
     # Column order (only keep those present)
     keep_cols = ["Item (SD)", "ATA Chapter Code", "Material Type", "Part Number", "Part Description", "Qty", "CLP", "Unit Price", "Extended Price","Discount %",
                  "Discount $", "Handling Fee %", "Handling Fee Price", "Excluded [O&A] Total Price", "Replacement Remarks",
-                 'Comments', "Service Order Equipment / MRB"
+                 'Comments', "Service Order Equipment / MRB", "Purchasing Document"
     ]
    
-    keep_cols = [c for c in keep_cols if c in final_qec_lru_df.columns]
-    final_qec_lru_df = final_qec_lru_df[keep_cols]
+    keep_cols1 = [c for c in keep_cols if c in final_qec_lru_df.columns]
+    final_qec_lru_df = final_qec_lru_df[keep_cols1]
+    
+    keep_cols2 = [c for c in keep_cols if c in final_qec_lru_df_vend.columns]
+    final_qec_lru_df_vend = final_qec_lru_df_vend[keep_cols2]
+
+    final_qec_lru_df_vend.to_excel("final_qec_lru_df_vend_TEST_3.xlsx", index = False)
  
     # Final cleaning and export
     keep_cols_ = [
@@ -7530,14 +7663,28 @@ def create_qec_lru(result: dict, output_excel: str):
     final_qec_lru_df = final_qec_lru_df[["Item (SD)", "ATA Chapter Code", "Material Type", "Part Number", "Part Description", "Qty", "CLP", "Unit Price", "Extended Price","Discount %",
                  "Discount $", "Handling Fee %", "Handling Fee Price", "Excluded [O&A] Total Price", "Replacement Remarks",
                  'Comments', "Service Order Equipment / MRB" ]]
+
+    # final_qec_lru_df_vend = final_qec_lru_df_vend[["Item (SD)", "ATA Chapter Code", "Material Type", "Part Number", "Part Description", "Qty", "CLP", "Unit Price", "Extended Price","Discount %",
+    #             "Discount $", "Handling Fee %", "Handling Fee Price", "Excluded [O&A] Total Price", "Replacement Remarks",
+    #             'Comments', "Service Order Equipment / MRB" ]]
+
+    final_qec_lru_df_vend.to_excel("final_qec_lru_df_vend_TEST_2.xlsx", index = False)
+
+    final_qec_lru_df_vend = final_qec_lru_df_vend[["Item (SD)", "ATA Chapter Code", "Material Type", "Part Number", "Part Description", "Qty", "CLP", "Unit Price", "Extended Price",
+                "Discount $", "Handling Fee %", "Handling Fee Price", "Excluded [O&A] Total Price", "Replacement Remarks",
+                'Comments', "Service Order Equipment / MRB", "Purchasing Document" ]]
  
    
     mask_zero = pd.to_numeric(final_qec_lru_df['CLP'], errors='coerce').fillna(0) == 0
+    mask_zero_vend = pd.to_numeric(final_qec_lru_df_vend['CLP'], errors='coerce').fillna(0) == 0
     mask_blank = final_qec_lru_df['CLP'].astype(str).str.strip().eq('') | final_qec_lru_df['CLP'].isna()
+    mask_blank_vend = final_qec_lru_df_vend['CLP'].astype(str).str.strip().eq('') | final_qec_lru_df_vend['CLP'].isna()
     mask = mask_zero | mask_blank
+    mask_vend = mask_zero_vend | mask_blank_vend
  
     # Set discount to blank (empty string) wherever the condition holds
     final_qec_lru_df.loc[mask, 'Discount %'] = ""
+    # final_qec_lru_df_vend.loc[mask, 'Discount %'] = ""
     
     price_cols = ["Excluded [O&A] Total Price", "Extended Price"]
  
@@ -7561,11 +7708,116 @@ def create_qec_lru(result: dict, output_excel: str):
             (final_qec_lru_df["Extended Price"] == 0)
         )
     ]
-    
+    final_qec_lru_df = final_qec_lru_df.drop_duplicates()
     final_qec_lru_df.to_excel("qec_mat.xlsx", index=False)
+
+    final_qec_lru_df_vend[price_cols] = (
+        final_qec_lru_df_vend[price_cols]
+        .apply(
+            lambda col: (
+                col.fillna(0)
+                .astype(str)
+                .str.strip()
+                .replace("", "0")
+                .astype(float)
+            )
+        )
+    )
+    
+    final_qec_lru_df_vend = final_qec_lru_df_vend[
+        ~(
+            (final_qec_lru_df_vend["Excluded [O&A] Total Price"] == 0) &
+            (final_qec_lru_df_vend["Extended Price"] == 0)
+        )
+    ]
+    final_qec_lru_df_vend = final_qec_lru_df_vend.drop_duplicates()
+    final_qec_lru_df_vend.to_excel("qec_mat_vend.xlsx", index=False)
+
+
+    # ---------------------------------------------------------
+    # Append SUBCON vendor rows into QEC Repair
+    # ---------------------------------------------------------
+    
+    # Step 1: Filter required vendor rows
+    subcon_vendor_df = final_qec_lru_df_vend[
+        final_qec_lru_df_vend["Material Type"].astype(str).str.lower().str.contains("subcon", na=False) &
+        (final_qec_lru_df_vend["Comments"] == "Exclusion as QEC")
+    ].copy()
+    
+    if not subcon_vendor_df.empty:
+    
+        # -------------------------------------------------
+        # Step 2: Apply Handling Fees
+        # -------------------------------------------------
+        # subcon_vendor_df = apply_handling_fees(result, subcon_vendor_df)
+    
+        # EXPECTATION:
+        # This function should return columns like:
+        # - handling fee %
+        # - handling fee price
+    
+        # If naming mismatch, normalize:
+        subcon_vendor_df.rename(columns={
+            'handling fee': 'Handling Fee %',
+            'handling_fee': 'Handling Fee Price'
+        }, inplace=True)
+    
+        # Safety (in case function naming differs)
+        if "Handling Fee %" not in subcon_vendor_df.columns:
+            subcon_vendor_df["Handling Fee %"] = ""
+        if "Handling Fee Price" not in subcon_vendor_df.columns:
+            subcon_vendor_df["Handling Fee Price"] = 0
+    
+        # -------------------------------------------------
+        # Step 3: Transform to repair format
+        # -------------------------------------------------
+        subcon_vendor_df_renamed = subcon_vendor_df.rename(columns={
+            "Material Type": "Repair Source",
+            "Part Number": "Part Number",
+            "Part Description": "Part Description",
+            "Qty": "Qty",
+            "Unit Price": "Unit Price",
+            "Extended Price": "Extended Price",
+            "Discount %": "Discount %",
+            "Discount $": "Discount $",
+            "Excluded [O&A] Total Price": "Excluded [O&A] Total Price",
+            "Comments": "Comments",
+            "Purchasing Document": "PO/Repair Tag"
+        })
+    
+        # Add missing repair-specific columns
+        # subcon_vendor_df_renamed["Item (SD)"] = ""
+        subcon_vendor_df_renamed["ATA Chapter Code"] = subcon_vendor_df_renamed.get("ATA Chapter Code", "")
+        subcon_vendor_df_renamed["Hour / CRD"] = ""
+        subcon_vendor_df_renamed["Repair Code / Service Level"] = "REPAIR"
+        # subcon_vendor_df_renamed["PO/Repair Tag"] = ""
+    
+        # -------------------------------------------------
+        # Step 4: Ensure schema alignment
+        # -------------------------------------------------
+        repair_cols = [
+            "Item (SD)", "ATA Chapter Code", "Repair Source", "Part Number",
+            "Part Description", "Qty", "Hour / CRD", "Unit Price", "Extended Price",
+            "Discount %", "Discount $","Handling Fee %", "Handling Fee Price", "Excluded [O&A] Total Price",
+            "Comments", "PO/Repair Tag", "Repair Code / Service Level"
+        ]
+    
+        for col in repair_cols:
+            if col not in subcon_vendor_df_renamed.columns:
+                subcon_vendor_df_renamed[col] = ""
+    
+        subcon_vendor_df_renamed = subcon_vendor_df_renamed[repair_cols]
+    
+        # -------------------------------------------------
+        # Step 5: Append to repair dataframe
+        # -------------------------------------------------
+        final_qec_lru_df_ = pd.concat(
+            [final_qec_lru_df_, subcon_vendor_df_renamed],
+            ignore_index=True
+        )
  
     final_qec_lru_df_ = final_qec_lru_df_[["Item (SD)", "ATA Chapter Code", "Repair Source", "Part Number", "Part Description", "Qty", "Hour / CRD", "Unit Price", "Extended Price",
-        "Discount %", "Discount $", "Excluded [O&A] Total Price", "Comments", "PO/Repair Tag", "Repair Code / Service Level"]]
+        "Discount %", "Discount $", "Handling Fee %", "Handling Fee Price", "Excluded [O&A] Total Price", "Comments", "PO/Repair Tag", "Repair Code / Service Level"]]
     
     final_qec_lru_df_[price_cols] = (
         final_qec_lru_df_[price_cols]
@@ -7587,11 +7839,651 @@ def create_qec_lru(result: dict, output_excel: str):
         )
     ]
     
+    final_qec_lru_df_ = final_qec_lru_df_[final_qec_lru_df_['Comments'] !='ACC/LRU Normal Exclusion']
+    final_qec_lru_df_.drop_duplicates(inplace = True)
     final_qec_lru_df_.to_excel("qec_rep.xlsx", index=False)
  
     qec_mat_sum = final_qec_lru_df["Excluded [O&A] Total Price"].sum()
+    qec_vend_sum = final_qec_lru_df_vend["Excluded [O&A] Total Price"].sum()
     qec_rep_sum = final_qec_lru_df_["Excluded [O&A] Total Price"].sum()
     return final_qec_lru_df, final_qec_lru_df_, qec_lru_sheet_name, qec_mat_sum, qec_rep_sum
+
+def create_misc_data():
+    # Define the data based on your provided table
+    data = [
+        ["Test Cell Charge", None, ""],
+        ["Fuel & Oil", None, ""],
+        ["Stand Repair", None, ""],
+        ["CFE parts import freight", None, ""],
+        ["Residue shipping", None, ""],
+        ["Transportation", None, ""],
+        ["Local Taxes", None, ""]
+    ]
+    
+    # Define the column headers
+    columns = ["Description", "Excluded [O&A] Price", "Comments"]
+    
+    # Create and return the DataFrame
+    misc_df = pd.DataFrame(data, columns=columns)
+    
+    misc_df.to_excel("overall_misc_data.xlsx", index=False)
+    misc_sheet_name = "Misc"
+    return misc_df, misc_sheet_name 
+
+def write_misc_df_with_gaps(
+    file_paths,
+    output_file,
+    sheet_name,
+    start_rows=None,
+    row_gaps=3,
+):
+    """
+    Write 1 or 2 DataFrames from Excel files into a target sheet with row gaps.
+ 
+    Args:
+        file_paths (list): List of 1 or 2 Excel file paths.
+        output_file (str): Path to save the final Excel file.
+        sheet_name (str): Target sheet name.
+        start_rows (list): List of starting rows (optional). If None, default to [6, None].
+        row_gaps (int): Number of blank rows between DataFrames.
+    Returns:
+        metadata (list of dict): Metadata of written DataFrames.
+    """
+    assert len(file_paths) in [1, 2], "Function supports only 1 or 2 Excel files"
+ 
+    dfs = [pd.read_excel(fp) for fp in file_paths]
+    metadata = []
+ 
+    # Default start_rows logic
+    if start_rows is None:
+        start_rows = [5] + [None] * (len(dfs) - 1)
+
+    elif len(start_rows) < len(dfs):
+        start_rows += [None] * (len(dfs) - len(start_rows))
+        
+    # Load or create workbook
+    try:
+        wb = load_workbook(output_file)
+    except FileNotFoundError:
+        wb = Workbook()
+ 
+    # Access or create the sheet
+    if sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+    else:
+        ws = wb.create_sheet(title=sheet_name)
+ 
+    # Clear existing content in the sheet
+    for row in ws.iter_rows():
+        for cell in row:
+            cell.value = None
+ 
+    # Initial row
+    current_row = start_rows[0] if start_rows[0] else 1
+ 
+    # Write each DataFrame
+    for idx, df in enumerate(dfs):
+        start_row = current_row
+        start_col = 1  # Column B
+        end_row = start_row + len(df)
+        end_col = start_col + len(df.columns) - 1
+ 
+        # Write DataFrame with header
+        for r_idx, row in enumerate(dataframe_to_rows(df, index=False, header=True), start=start_row):
+            for c_idx, value in enumerate(row, start=start_col):
+                ws.cell(row=r_idx, column=c_idx, value=value)
+ 
+        metadata.append({
+            "df_index": idx + 1,
+            "start_row": start_row,
+            "end_row": end_row,
+            "start_col": start_col,
+            "end_col": end_col,
+            "num_rows": len(df),
+            "num_cols": len(df.columns)
+        })
+ 
+        # Prepare for next block
+        current_row = end_row + row_gaps + 1
+ 
+    wb.save(output_file)
+    return metadata
+# def fill_misc_sheet(invoice_path, misc_sheet_name, metadata_misc):
+#     """
+#     Fills the Misc sheet using metadata.
+#     Extracts the DF from metadata, writes headers at Row 5, and data starting at Row 6.
+#     """
+#     # Extract metadata and the actual DataFrame object
+#     num_rows_1 = metadata_misc[0]["num_rows"] 
+#     misc_df = metadata_misc[0]["df_index"] # Assuming this contains the DF object
+    
+#     wb = load_workbook(invoice_path)
+#     if misc_sheet_name not in wb.sheetnames:
+#         wb.create_sheet(misc_sheet_name)
+#     ws = wb[misc_sheet_name]
+
+#     # === 1. Column & Row Formatting ===
+#     ws.column_dimensions['A'].width = 45
+#     ws.column_dimensions['B'].width = 25
+#     ws.column_dimensions['C'].width = 35
+#     ws.column_dimensions['D'].width = 20
+    
+#     for r in range(1, 20):
+#         ws.row_dimensions[r].height = 22
+
+#     # === 2. Styles ===
+#     dark_blue_fill = PatternFill(start_color="050543", end_color="050543", fill_type="solid")
+#     white_bold_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+#     black_font = Font(name="Arial", size=11)
+#     border_thin = Border(left=Side(style='thin'), right=Side(style='thin'), 
+#                          top=Side(style='thin'), bottom=Side(style='thin'))
+    
+#     center_align = Alignment(horizontal="center", vertical="center")
+#     left_align = Alignment(horizontal="left", vertical="center", indent=1)
+#     right_align = Alignment(horizontal="right", vertical="center")
+
+#     # === 3. Header & Logo ===
+#     try:
+#         img = Image('ge_new_logo.png')
+#         img.height, img.width = 40, 100
+#         ws.add_image(img, 'A1')
+#     except: pass
+
+#     ws["B1"].value = "GE Aerospace"
+#     ws["B1"].font = Font(name='Arial', bold=True, size=16, color="050543")
+
+#     # === 4. Grand Total Section (Row 1-2) ===
+#     ws["D1"].value = "Excluded [O&A]\nPrice"
+#     ws["D1"].fill = dark_blue_fill
+#     ws["D1"].font = white_bold_font
+#     ws["D1"].alignment = Alignment(horizontal="center", wrap_text=True)
+
+#     ws["C2"].value = "Grand Total"
+#     ws["C2"].fill = dark_blue_fill
+#     ws["C2"].font = white_bold_font
+#     ws["C2"].alignment = center_align
+    
+#     # Calculate range dynamically
+#     last_data_row = 6 + num_rows_1 - 1
+#     ws["D2"].value = f"=SUM(B6:B{last_data_row})"
+#     ws["D2"].fill = dark_blue_fill
+#     ws["D2"].font = white_bold_font
+#     ws["D2"].alignment = center_align 
+#     ws["D2"].number_format = '_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)'
+
+#     # === 5. Main Table Headers (Row 5) ===
+#     headers = ["Description", "Excluded [O&A] Price", "Comments"]
+#     for i, text in enumerate(headers, start=1):
+#         cell = ws.cell(row=5, column=i, value=text)
+#         cell.fill = dark_blue_fill
+#         cell.font = white_bold_font
+#         cell.alignment = center_align
+#         cell.border = border_thin
+
+#     # === 6. Writing Table Data (Starts at A6) ===
+#     # We iterate using .values to skip the original DF header
+#     for i, row_values in enumerate(misc_df.values, start=6):
+        
+#         # Column A: Description (Index 0)
+#         desc_cell = ws.cell(row=i, column=1, value=row_values[0])
+#         desc_cell.alignment = left_align
+        
+#         # Column B: Price with TBD Logic (Index 1)
+#         price_val = row_values[1]
+#         price_cell = ws.cell(row=i, column=2)
+        
+#         if price_val is None or str(price_val).strip() in ["", "nan", "NaN", "None"]:
+#             price_cell.value = "TBD"
+#             price_cell.alignment = center_align
+#         else:
+#             price_cell.value = price_val
+#             price_cell.alignment = right_align
+#             price_cell.number_format = '_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)'
+
+#         # Column C: Comments (Index 2)
+#         comment_val = row_values[2] if len(row_values) > 2 else ""
+#         ws.cell(row=i, column=3, value=comment_val).alignment = left_align
+
+#         # Apply borders/font to the row for columns A, B, and C
+#         for col_idx in range(1, 4):
+#             cell = ws.cell(row=i, column=col_idx)
+#             cell.border = border_thin
+#             cell.font = black_font
+
+#     ws.sheet_view.showGridLines = False
+#     wb.save(invoice_path)
+#     print(f"[INFO] ✅ Misc sheet populated via Metadata starting at A6.")
+
+def fill_misc_sheet(invoice_path, misc_sheet_name, misc_df):
+    """
+    Fills the Misc sheet using a direct DataFrame object.
+    Starts writing data at A6 and handles empty prices as 'TBD'.
+    """
+    wb = load_workbook(invoice_path)
+    if misc_sheet_name not in wb.sheetnames:
+        wb.create_sheet(misc_sheet_name)
+    ws = wb[misc_sheet_name]
+
+    # === 1. Column & Row Formatting ===
+    ws.column_dimensions['A'].width = 45  # Description
+    ws.column_dimensions['B'].width = 25  # Price
+    ws.column_dimensions['C'].width = 35  # Comments
+    ws.column_dimensions['D'].width = 20  # Grand Total Area
+    
+    # for r in range(1, 20): # Ensure enough rows have standard height
+    #     ws.row_dimensions[r].height = 22
+
+    # === 2. Styles ===
+    dark_blue_fill = PatternFill(start_color="050543", end_color="050543", fill_type="solid")
+    white_bold_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+    black_font = Font(name="Arial", size=11)
+    border_thin = Border(left=Side(style='thin'), right=Side(style='thin'), 
+                         top=Side(style='thin'), bottom=Side(style='thin'))
+    
+    center_align = Alignment(horizontal="center", vertical="center")
+    left_align = Alignment(horizontal="left", vertical="center", indent=1)
+    right_align = Alignment(horizontal="right", vertical="center")
+    white_side = Side(border_style="thin", color="FFFFFF")
+    white_border = Border(left=white_side, right=white_side, top=white_side, bottom=white_side)
+
+    # === 3. Header & Logo ===
+    try:
+        img = Image('ge_new_logo.png')
+        img.height, img.width = 40, 100
+        ws.add_image(img, 'A1')
+    except: pass
+
+    # ws["B1"].value = "GE Aerospace"
+    # ws["B1"].font = Font(name='Arial', bold=True, size=16, color="050543")
+
+    # === 4. Grand Total Section (Row 1-2) ===
+    ws["D1"].value = "Excluded [O&A]\nPrice"
+    ws["D1"].fill = dark_blue_fill
+    ws["D1"].font = white_bold_font
+    ws["D1"].alignment = center_align
+    ws["D1"].border = white_border
+    ws["D1"].alignment = Alignment(horizontal="center", wrap_text=True)
+
+    ws["C2"].value = "Grand Total"
+    ws["C2"].fill = dark_blue_fill
+    ws["C2"].font = white_bold_font
+    ws["C2"].border = white_border
+    ws["C2"].alignment = center_align
+    
+    # Range is calculated dynamically based on misc_df length
+    last_data_row = 6 + len(misc_df) - 1
+    ws["D2"].value = f"=SUM(B6:B{last_data_row})"
+    ws["D2"].fill = dark_blue_fill
+    ws["D2"].font = white_bold_font
+    ws["D2"].alignment = center_align 
+    ws["D2"].border = white_border
+    ws["D2"].number_format = '_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)'
+
+    # === 5. Main Table Headers (Row 5) ===
+    headers = ["Description", "Excluded [O&A] Price", "Comments"]
+    for i, text in enumerate(headers, start=1):
+        cell = ws.cell(row=5, column=i, value=text)
+        cell.fill = dark_blue_fill
+        cell.font = white_bold_font
+        cell.border = white_border
+        cell.alignment = center_align
+
+    # === 6. Writing Table Data (Starts at A6) ===
+    # Use .values to automatically skip the DataFrame header
+    for i, row_values in enumerate(misc_df.values, start=6):
+        
+        # Column A: Description
+        desc_cell = ws.cell(row=i, column=1, value=row_values[0])
+        desc_cell.alignment = left_align
+        
+        # Column B: Price with TBD Logic
+        price_val = row_values[1]
+        price_cell = ws.cell(row=i, column=2)
+        
+        if price_val is None or str(price_val).strip() in ["", "nan", "NaN"]:
+            price_cell.value = "TBD"
+            price_cell.alignment = center_align
+        else:
+            price_cell.value = price_val
+            price_cell.alignment = right_align
+            price_cell.number_format = '_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)'
+
+        # Column C: Comments
+        comment_val = row_values[2] if len(row_values) > 2 else ""
+        ws.cell(row=i, column=3, value=comment_val).alignment = left_align
+
+        # Apply borders/font to the row
+        for col_idx in range(1, 4):
+            cell = ws.cell(row=i, column=col_idx)
+            cell.border = border_thin
+            cell.font = black_font
+
+    ws.sheet_view.showGridLines = False
+    wb.save(invoice_path)
+    print(f"[INFO] ✅ Misc sheet populated with TBD logic.")  
+    
+    
+def create_fpla_and_labor_data(result: dict, year):
+    year_col = str(year).strip().lower()
+    
+    files = ["final_summary_material.xlsx", "final_summary_repair.xlsx", "final_summary_vendor.xlsx"]
+    cols = ["ata4", "cs_wks_level", "wks_num"]
+    dataframes = []
+    
+    for file in files:
+        try:
+            # 1. Read only specific columns; throws ValueError if columns are missing
+            df = pd.read_excel(file, usecols=cols)
+            dataframes.append(df)
+        except ValueError:
+            print(f"Error: {file} is missing required columns: {cols}")
+        except Exception as e:
+            print(f"An unexpected error occurred reading {file}: {e}")
+
+    try:
+        # Combine and Filter
+        combined_df = pd.concat(dataframes, ignore_index=True)
+        
+        # Condition: level is 1 AND num is 2 or 3
+        mask = (combined_df["cs_wks_level"] == 1) & (combined_df["wks_num"].isin([2, 3]))
+        
+        # Remove duplicates and reset index for a clean final DF
+        final_df = combined_df[mask].drop_duplicates().reset_index(drop=True)
+        print(final_df)
+
+    except Exception as e:
+        print(f"Error during data processing: {e}")
+        
+    # ===================================
+    # ===================================
+    fpls_pricing_df = get_dataframe_by_file_and_sheet(
+        all_dataframes=result["dataframes"], 
+        file_key="contract", 
+        sheet_name_substring="fpls pricing"
+    )
+    print(fpls_pricing_df.columns)
+    fpls_pricing_df.columns = [str(c).strip().lower() for c in fpls_pricing_df.columns]
+    fpls_pricing_df = fpls_pricing_df[["esm chapter", "workscope", year_col]]
+    fpls_pricing_df = fpls_pricing_df.rename(columns={year_col: "fpls_price"})
+    print(f"FPLS Price DF Columns : {fpls_pricing_df.columns}")
+    
+
+    # This turns "EL 72-23-76" or "72-23" into "7223"
+    def extract_ata4(text):
+        if pd.isna(text): return None
+        digits = "".join(re.findall(r'\d+', str(text)))
+        return digits[:4] if len(digits) >= 4 else None
+
+    # Create the temporary key in the other DataFrame
+   
+    fpls_pricing_df['ata4_key'] = fpls_pricing_df['esm chapter'].apply(extract_ata4)
+    # Use .str.strip() instead of .strip()
+    final_df['ata4'] = final_df['ata4'].astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
+
+    # Do the same for the pricing key to ensure they are identical strings
+    fpls_pricing_df['ata4_key'] = fpls_pricing_df['ata4_key'].astype(str).str.strip()
+
+    # Now the merge will run without the float/object error
+    merged_df = pd.merge(
+        final_df, 
+        fpls_pricing_df, 
+        left_on='ata4', 
+        right_on='ata4_key', 
+        how='left'
+    )
+
+    
+    print(merged_df)
+    
+    
+    fpls_columns = [
+        "ATA", "Task", "Standard Price", "Minimum", "Performance", 
+        "Full", "Contract Workscope", "Final Workscope", 
+        "Excluded [O&A] Price", "Comments"
+    ]
+    
+    fpls_df = pd.DataFrame(columns=fpls_columns)
+
+    # Map the data from your merged_df
+    fpls_df["ATA"] = merged_df["esm chapter"]
+    fpls_df["Task"] = merged_df["workscope"]
+    fpls_df["Standard Price"] = merged_df["fpls_price"]
+
+    # Define the mapping for workscope descriptions
+    wks_mapping = {1: "Minimum", 2: "Half", 3: "Full"}
+    # Map the numeric levels to text (1 -> Minimum, etc.)
+    fpls_df["Contract Workscope"] = merged_df["cs_wks_level"].map(wks_mapping)
+    fpls_df["Final Workscope"] = merged_df["wks_num"].map(wks_mapping)
+
+    # fpls_data = [
+    #     ["72-00-00", "Engine Inspection", 5000, 4500, "High", "Yes", "Basic", "Full Overhaul", 1200.50, "Urgent repair needed"],
+    #     ["72-30-00", "Compressor Wash", 1200, 1100, "Standard", "No", "Routine", "Routine", None, "Next due in 500 hrs"],
+    #     ["73-10-00", "Fuel Pump Testing", 2500, 2200, "Optimal", "Yes", "Service Bulletin", "SB-442 Applied", 500.00, ""],
+    #     ["75-20-00", "Anti-Ice Valve Replacement", 8000, 7500, "N/A", "Yes", "Ad-hoc", "Replaced", 0.00, "Part sourced from stock"],
+    #     ["80-11-00", "Starter Motor Check", 900, 850, "Low", "No", "Minor", "Inspected", None, "TBD"]
+    # ]
+
+    # fpls_df = pd.DataFrame(fpls_data, columns=fpls_columns)
+    # fpls_df = pd.DataFrame(columns=fpls_columns)
+    print(fpls_df)
+    
+    labor_columns = [
+        "ATA", 
+        "Module Description", 
+        "Hours", 
+        "Excluded [O&A] Price", 
+        "Comments"
+    ]
+
+    # labor_data = [
+    #     ["72-31-00", "High Pressure Compressor", 45.5, 12500.00, "Routine overhaul"],
+    #     ["72-41-00", "Combustion Section", 22.0, 8400.50, "Borescope inspection required"],
+    #     ["72-51-00", "High Pressure Turbine", 60.0, np.nan, "TBD - Awaiting part inspection"],
+    #     ["72-00-00", "Accessory Gearbox", 12.5, 3200.00, "Seal replacement"],
+    #     ["72-30-00", "Fan Module", 18.0, 0.00, "Warranty coverage applies"]
+    # ]
+
+    # labor_df = pd.DataFrame(labor_data, columns=labor_columns)
+    labor_df = pd.DataFrame(columns=labor_columns)
+    
+    fpls_df.to_excel("overall_fpls_data.xlsx", index=False)
+    labor_df.to_excel("overall_labor_data.xlsx", index=False)
+    
+    fpls_labor_sheet_name = "FPLS & Labor"
+    return fpls_df, labor_df, fpls_labor_sheet_name 
+
+def fill_fpls_and_labor_sheet(invoice_path, fpls_labor_sheet_name, fpls_df, labor_df):
+    """
+    Fills the FPLS and Labor sheet. 
+    Note: Column A is left empty. Data starts from Column B.
+    """
+    try:
+        # --- 1. Load Workbook and Sheet ---
+        if not os.path.exists(invoice_path):
+            raise FileNotFoundError(f"File not found: {invoice_path}")
+            
+        wb = load_workbook(invoice_path)
+        if fpls_labor_sheet_name not in wb.sheetnames:
+            ws = wb.create_sheet(fpls_labor_sheet_name)
+        else:
+            ws = wb[fpls_labor_sheet_name]
+
+        # --- 2. Column Formatting (Starting from B) ---
+        ws.column_dimensions['A'].width = 5   # Empty Column
+        ws.column_dimensions['B'].width = 20  # ATA
+        ws.column_dimensions['C'].width = 40  # Task
+        ws.column_dimensions['D'].width = 15  # Standard Price
+        ws.column_dimensions['E'].width = 25  # Minimum
+        ws.column_dimensions['F'].width = 20  # Performance
+        ws.column_dimensions['G'].width = 15  # Full
+        ws.column_dimensions['H'].width = 25  # Contract Workscope
+        ws.column_dimensions['I'].width = 25  # Final Workscope
+        ws.column_dimensions['J'].width = 25  # Excluded [O&A] Price (Column 10)
+        ws.column_dimensions['K'].width = 25  # Comments
+
+        # --- 3. Styles ---
+        dark_blue_fill = PatternFill(start_color="050543", end_color="050543", fill_type="solid")
+        white_bold_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+        black_font = Font(name="Arial", size=11)
+        border_thin = Border(left=Side(style='thin'), right=Side(style='thin'), 
+                             top=Side(style='thin'), bottom=Side(style='thin'))
+        
+        center_align = Alignment(horizontal="center", vertical="center")
+        left_align = Alignment(horizontal="left", vertical="center", indent=1)
+        right_align = Alignment(horizontal="right", vertical="center")
+        white_side = Side(border_style="thin", color="FFFFFF")
+        white_border = Border(left=white_side, right=white_side, top=white_side, bottom=white_side)
+        curr_format = '_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)'
+
+        # --- 4. Logo & Header ---
+        try:
+            if os.path.exists('ge_new_logo.png'):
+                img = Image('ge_new_logo.png')
+                img.height, img.width = 40, 100
+                ws.add_image(img, 'B1') # Moved to B1
+        except: pass
+
+        # ws["B1"].value = "GE Aerospace"
+        # ws["B1"].font = Font(name='Arial', bold=True, size=16, color="050543")
+
+        # --- 5. Grand Total Header (Top Right) ---
+        ws["K1"].value = "Excluded [O&A]\nPrice"
+        ws["K1"].fill = dark_blue_fill
+        ws["K1"].font = white_bold_font
+        ws["K1"].border = white_border
+        ws["K1"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+        ws["J2"].value = "Grand Total"
+        ws["J2"].fill = dark_blue_fill
+        ws["J2"].font = white_bold_font
+        ws["J2"].border = white_border
+        ws["J2"].alignment = center_align
+        
+        # --- 6. FPLS Table Headers (Row 4, Starting Col B/2) ---
+        fpls_headers = [
+            "ATA", "Task", "Standard Price", "Minimum", "Performance", 
+            "Full", "Contract Workscope", "Final Workscope", 
+            "Excluded [O&A] Price", "Comments"
+        ]
+        
+        for i, text in enumerate(fpls_headers, start=2): # Start at 2 for Column B
+            cell = ws.cell(row=4, column=i, value=text)
+            cell.fill = dark_blue_fill
+            cell.font = white_bold_font
+            cell.alignment = center_align
+            cell.border = white_border
+
+        # --- 7. FPLS Data Writing (Starts at B6) ---
+        # Data Loop
+        for i, row_values in enumerate(fpls_df.values, start=6):
+            for col_offset, value in enumerate(row_values, start=2): # Start at Column B
+                cell = ws.cell(row=i, column=col_offset, value=value)
+                # cell.border = border_thin
+                cell.font = black_font
+                cell.border = white_border
+                
+                # Excluded [O&A] Price logic (Column J / Index 10)
+                if col_offset == 10: 
+                    if pd.isna(value) or str(value).strip() in ["", "nan"]:
+                        cell.value = "TBD"
+                        cell.alignment = center_align
+                    else:
+                        cell.alignment = right_align
+                        cell.number_format = curr_format
+                elif col_offset in [4, 5]: # Price cols (D, E)
+                    cell.alignment = right_align
+                    cell.number_format = curr_format
+                else:
+                    cell.alignment = left_align
+
+        # --- 8. FPLS Subtotal (Col J) ---
+        last_fpls_row = 6 + len(fpls_df) - 1
+        fpls_sub_row = last_fpls_row + 1
+        
+        ws.cell(row=fpls_sub_row, column=9, value="Sub Total").fill = dark_blue_fill
+        ws.cell(row=fpls_sub_row, column=9).font = white_bold_font
+        
+        fpls_total_cell = ws.cell(row=fpls_sub_row, column=10) # Column J
+        fpls_total_cell.value = f"=SUM(J6:J{last_fpls_row})"
+        fpls_total_cell.fill = dark_blue_fill
+        fpls_total_cell.font = white_bold_font
+        fpls_total_cell.border = white_border
+        fpls_total_cell.number_format = curr_format
+
+        # --- 9. Labor Table (Starts 5 rows below FPLS Subtotal) ---
+        labor_header_row = fpls_sub_row + 5
+        ws.merge_cells(f'B{labor_header_row}:D{labor_header_row}') # Merge B:D
+        lab_title = ws[f"B{labor_header_row}"]
+        lab_title.value = "HOURLY LABOR"
+        lab_title.fill = dark_blue_fill
+        lab_title.font = white_bold_font
+        lab_title.border = white_border
+        lab_title.alignment = center_align
+
+        # Labor Headers
+        labor_cols_row = labor_header_row + 1
+        labor_columns = ["ATA", "Module Description", "Hours", "Excluded [O&A] Price", "Comments"]
+        for i, text in enumerate(labor_columns, start=2): # Start at 2 for Column B
+            cell = ws.cell(row=labor_cols_row, column=i, value=text)
+            cell.fill = dark_blue_fill
+            cell.font = white_bold_font
+            cell.alignment = center_align
+            # cell.border = border_thin
+            cell.border = white_border
+
+        # --- 10. Labor Data Writing ---
+        labor_data_start = labor_cols_row + 1
+        for i, row_values in enumerate(labor_df.values, start=labor_data_start):
+            for col_offset, value in enumerate(row_values, start=2): # Start Column B
+                cell = ws.cell(row=i, column=col_offset, value=value)
+                cell.border = border_thin
+                cell.font = black_font
+                
+                if col_offset == 4: # Hours (Col D)
+                    cell.alignment = right_align
+                    cell.number_format = '0.00'
+                elif col_offset == 5: # Labor Price (Col E)
+                    if pd.isna(value) or str(value).strip() in ["", "nan"]:
+                        cell.value = "TBD"
+                        cell.alignment = center_align
+                    else:
+                        cell.alignment = right_align
+                        cell.number_format = curr_format
+                else:
+                    cell.alignment = left_align
+
+        # --- 11. Labor Subtotal & Grand Total Formula ---
+        last_labor_row = labor_data_start + len(labor_df) - 1
+        labor_sub_row = last_labor_row + 1
+        
+        ws.cell(row=labor_sub_row, column=4, value="Sub Total").fill = dark_blue_fill
+        ws.cell(row=labor_sub_row, column=4).font = white_bold_font
+        ws.cell(row=labor_sub_row, column=4).border = white_border
+        
+        labor_total_cell = ws.cell(row=labor_sub_row, column=5) # Column E
+        labor_total_cell.value = f"=SUM(E{labor_data_start}:E{last_labor_row})"
+        labor_total_cell.fill = dark_blue_fill
+        labor_total_cell.font = white_bold_font
+        labor_total_cell.border = white_border
+        labor_total_cell.number_format = curr_format
+
+        # FINAL GRAND TOTAL Formula (Sums both subtotal cells)
+        ws["K2"].value = f"=J{fpls_sub_row} + E{labor_sub_row}"
+        ws["K2"].fill = dark_blue_fill
+        ws["K2"].font = white_bold_font
+        ws["K2"].border = white_border
+        ws["K2"].alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+        # --- 12. Save ---
+        ws.sheet_view.showGridLines = False
+        wb.save(invoice_path)
+        print(f"[SUCCESS] Sheet '{fpls_labor_sheet_name}' updated in {invoice_path}")
+
+    except PermissionError:
+        print(f"[ERROR] Permission Denied. Please close '{invoice_path}' and try again.")
+    except Exception as e:
+        print(f"[ERROR] An unexpected error occurred: {e}")
+
 
 def create_pma_der(result: dict, output_excel: str):
     final_matl_df = pd.read_excel("revised_final_summary_material.xlsx")
@@ -7699,7 +8591,7 @@ def create_missing_on_receipts(result: dict, output_excel: str):
     # mor_df.to_excel("checkkkkk.xlsx", index=False)
     # Cost > 0, pn_clp_lookup is > 0, discount = 0.12, disconut_falg = "Discount"
     mask_pn_clp_lookup_above_0 = (mor_df["cost"] > 0) & (mor_df["pn_clp_lookup"] > 0)
-    mor_df.loc[mask_pn_clp_lookup_above_0, "discount"] = 0.12 #
+    mor_df.loc[mask_pn_clp_lookup_above_0, "discount"] = 0.05
     mor_df.loc[mask_pn_clp_lookup_above_0, "discount_flag"] = "Discount"
 
     # Discount = 0, disconut_falg = "No Discount"
@@ -7768,7 +8660,7 @@ def apply_qpe_limits(
     text_cols: list[str] | None = None,
     qty_col_hint: str | None = None,
     highlight_col: str = "_qpe_highlight"
-) -> pd.DataFrame:
+    ) -> pd.DataFrame:
     df = invoice_df.copy()
     df.columns = [str(c).strip() for c in df.columns]
  
@@ -8111,7 +9003,7 @@ def create_material_repair(result: dict, output_excel: str):
         (mat_updated_df["cost"] > 0) &
         (mat_updated_df["pn_clp_lookup"] > 0)
     )
-    mat_updated_df.loc[mask_clp_above_0, "discount"] = 0.12
+    mat_updated_df.loc[mask_clp_above_0, "discount"] = 0.05
     mat_updated_df.loc[mask_clp_above_0, "discount_flag"] = "Discount"
  
     mask_used = mat_updated_df["Status"] == "USED"
@@ -8262,6 +9154,7 @@ def create_material_repair(result: dict, output_excel: str):
     mat_updated_df.to_excel("mat_table_before.xlsx")
 
     mat_filt = ('Exclusion as WKS = 1', 'Exclusion as WKS = 2', 'Exclusion as WKS = 0','Exclusion as FOD')
+    mat_updated_df['Comments'] = mat_updated_df['Comments'].astype(str)
     mat_updated_df = mat_updated_df[mat_updated_df['Comments'].str.startswith(mat_filt,na=False)]
     mat_updated_df.drop_duplicates(inplace=True)
     
@@ -8298,8 +9191,8 @@ def create_material_repair(result: dict, output_excel: str):
     mask_cond1 = rep_df["MOD4"].between(7200, 7209)
     rep_df.loc[mask_cond1, "remarks"] = "Inclusion as 72"
 
-    rep_df['remarks'] = rep_df.apply(check_exclusion_remarks, axis=1)
-    rep_df['remarks'] = rep_df.apply(check_inclusion_remarks, axis=1)
+    # rep_df['remarks'] = rep_df.apply(check_exclusion_remarks, axis=1)
+    # rep_df['remarks'] = rep_df.apply(check_inclusion_remarks, axis=1)
     # rep_df.to_excel("refined_rep.xlsx", index=False)
     
     # repair discount "Component Repairs"
@@ -8339,6 +9232,7 @@ def create_material_repair(result: dict, output_excel: str):
     ]]
 
     rep_filt = ('Exclusion as WKS = 1', 'Exclusion as WKS = 2', 'Exclusion as WKS = 0','Exclusion as FOD')
+    rep_df['Comments'] = rep_df['Comments'].astype(str)
     rep_dff = rep_df[(rep_df['Comments'].str.startswith(rep_filt,na=False))]
     rep_df = rep_dff[(rep_dff['MOD4'] >= 7221) & (rep_dff['MOD4'] <= 7263)]
     rep_df.drop_duplicates(inplace=True)
@@ -8466,6 +9360,7 @@ def create_material_repair(result: dict, output_excel: str):
     # ven_org_df.drop_duplicates(subset=["item (sd)"], keep="first", inplace=True)
 
     ven_filt = ('Inclusion as WKS = 1', 'Inclusion as WKS = 2', 'Exclusion as WKS = 1', 'Exclusion as WKS = 2', 'Exclusion as WKS = 0','Exclusion as FOD')
+    rep_df['Comments'] = rep_df['Comments'].astype(str)
     ven_updated_df = ven_org_df[ven_org_df['remarks'].str.startswith(ven_filt,na=False)]
     ven_updated_df.drop_duplicates(inplace=True)
     # ven_org_filt_df.to_excel("ven_org_df.xlsx", index=False)
@@ -8538,6 +9433,7 @@ def create_material_repair(result: dict, output_excel: str):
     ]]
     ven_updated_df["Vendor Invoice Amount"] = ven_updated_df["Vendor Invoice Amount"] * ven_updated_df["Qty"]
     ven_filt = ('Exclusion as WKS = 1', 'Exclusion as WKS = 2', 'Exclusion as WKS = 0','Exclusion as FOD')
+    ven_updated_df['Comments'] = ven_updated_df['Comments'].astype(str)
     ven_updated_df = ven_updated_df[ven_updated_df['Comments'].str.startswith(ven_filt,na=False)]
     ven_updated_df.drop_duplicates(inplace=True)
 
@@ -8641,11 +9537,40 @@ def create_taxes(result:dict, output_excel: str):
 
 def create_service_bulletin(result: dict, output_excel: str):
     fin_sb_ = pd.read_excel("service_bulletin_remarks.xlsx")
+    
+    # ========= SB CAP ========
+    fin_sb_.drop_duplicates(
+        subset=["sb_x","material",'item (sd)'],
+        keep="first",
+        inplace=True
+    )
+    # Create mask for target rows
+    mask = fin_sb_['mtl sb remarks'] == 'Inclusion as SB'
+    
+    # Calculate the total for those specific rows
+    total_sum = fin_sb_.loc[mask, 'matl_clp_lookup'].sum()
+    print(f"Total Material Inclusion Sum : {total_sum}")
+    
+    # Initialize the column with total_sum
+    fin_sb_.loc[mask, 'total_mtl_sb_included_value'] = total_sum
+    
+    # If sum > 100k, update only the target rows
+    if total_sum > 100000:
+        fin_sb_.loc[mask, 'mtl sb remarks'] = "Exclusion as MTL SB"
+        
+    fin_sb_.to_excel('service_bulletin_after_removing_duplicate.xlsx', index=False)
+    
+        
+    # return sb_df
+    
+    # apply_sb_cap(df=sb_df, pipeline_type='Total Included Price', sb_remarks_col= 'material sb remarks', price_col="")
+    
     fin_sb_df_with_mod = create_module_columns(fin_sb_)
+ 
  
     # Filter "remarks" column --> without previous rules-based remarks
     prev_remark = ["MATL UNKNOWN"]
-    fin_sb_df_with_mod = fin_sb_df_with_mod[(fin_sb_df_with_mod['remarks'].isin(prev_remark))]
+    fin_sb_df_with_mod = fin_sb_df_with_mod[(fin_sb_df_with_mod['remarks'].isin(prev_remark))]   
  
     fin_sb_df_with_mod.to_excel("revised_sb_material.xlsx")
     fin_sb_dff = pd.read_excel("revised_sb_material.xlsx")
@@ -8672,11 +9597,20 @@ def create_service_bulletin(result: dict, output_excel: str):
             else None
         )
     )
- 
+    sb_df.to_excel("create_service_bulletin_2.xlsx", index=False)
     #23-12-2025
-    sb_df2=sb_df.copy().dropna(subset=['sb'])
-    sb_df2['new_remark'] = sb_df2['mtl sb remarks'].astype(str) + sb_df2['sb'].astype(str)
-
+    # sb_df2=sb_df.copy().dropna(subset=['sb'])
+    if 'sb_y' in sb_df.columns:
+        sb_df2=sb_df.copy().dropna(subset=['sb_y'])
+    else:
+        sb_df2=sb_df.copy().dropna(subset=['sb'])
+       
+    # sb_df2['new_remark'] = sb_df2['mtl sb remarks'].astype(str) + sb_df2['sb'].astype(str)
+    if 'sb_y' in sb_df.columns:
+        sb_df2['new_remark'] = sb_df2['mtl sb remarks'].astype(str) + sb_df2['sb_y'].astype(str)
+    else:
+        sb_df2['new_remark'] = sb_df2['mtl sb remarks'].astype(str) + sb_df2['sb'].astype(str)
+        
     sb_df2.rename(columns={
         'item (sd)': 'Item (SD)',
         'module': 'ATA Chapter Code',
@@ -8716,14 +9650,13 @@ def create_service_bulletin(result: dict, output_excel: str):
     sb_df2.to_excel("Sb_test_23.xlsx", index=False)
     # … all your renaming and calculations …
 
-# Add the new column before writing sb_df out
+    # Add the new column before writing sb_df out
     sb_df["Comments"] = (
-        "OEM CAT " + sb_df["oem category"].fillna("").astype(int).astype(str) +
-        " / UAL CODE " + sb_df["ual code"].astype(str)
+        "OEM CAT " + sb_df["oem category"].fillna("").astype(int).astype(str) 
     )
 
     # Now export with the new column included
-    # sb_df.to_excel("Sb_before_concat_mat.xlsx", index=False)
+    sb_df.to_excel("Sb_before_concat_mat.xlsx", index=False)
  
     sb_df.rename(columns={'refine_module': 'Module',
                             'description_x': 'Part Name',
@@ -8734,9 +9667,13 @@ def create_service_bulletin(result: dict, output_excel: str):
                             'discount' : 'Discount',
                             'item (sd)': 'Item (SD)',
                             'total_price' : 'Material', # 'SB Description' 'sb description': 'SB Description'
-                            'irc description': 'Removal Cause', 'sb_x' : 'SB', 'sb description_x': 'Description', 'category': 'SB Category'}, inplace=True)
+                            'irc description': 'Removal Cause', 
+                            'sb_x' : 'SB', 
+                            'sb description_x': 'Description', 
+                            'category': 'SB Category',
+                            }, inplace=True)
     sb_df['Description'] = sb_df['Description'].fillna(sb_df['Part Name'])
-    
+     
     # sb_df['Material'] = (sb_df['Extended Price']) - (sb_df['Extended Price'] * sb_df['Discount'])
     
     # sb_df['Material'] = np.where(
@@ -8759,14 +9696,35 @@ def create_service_bulletin(result: dict, output_excel: str):
     sb_df['Repair'] = sb_df['Repair'].fillna(0)
 
     sb_df = sb_df[['Item (SD)','SB','Part Number', 'SB Category', 'Labor', 'Material', 'Repair', 'Comments']]
+    # sb_df = sb_df[['Item (SD)','SB','Part Number', 'SB Category', 'Labor', 'Material', 'Repair', 'Comments', 'Material SB Remarks', 'Total Included Price']]
     
     
-    # sb_df.to_excel("Sb_before_concat_mat_1.xlsx", index=False)
-    
- 
+    sb_df.to_excel("Sb_before_concat_mat_1.xlsx", index=False)
 
     # Repair
     fin_rep_ = pd.read_excel("repair_service_bulletin_remarks.xlsx")
+    # ========= SB CAP ========
+    fin_rep_.drop_duplicates(
+        subset=["sb_x","inspected part no.",'br item'],
+        keep="first",
+        inplace=True
+    )
+    # Create mask for target rows
+    mask = fin_rep_['repair sb remarks'] == 'Inclusion as SB'
+    
+    # Calculate the total for those specific rows
+    total_sum = fin_rep_.loc[mask, 'total_price_final'].sum()
+    print(f"Total Repair Inclusion Sum : {total_sum}")
+    
+    # Initialize the column with total_sum
+    fin_rep_.loc[mask, 'total_repair_sb_included_value'] = total_sum
+    
+    # If sum > 100k, update only the target rows
+    if total_sum > 100000:
+        fin_rep_.loc[mask, 'repair sb remarks'] = "Exclusion as REPAIR SB"
+        
+    fin_rep_.to_excel('service_bulletin_repair_after_removing_duplicate.xlsx', index=False)
+        
     fin_rep_df_with_mod = create_module_columns(fin_rep_)
  
     fin_rep_df_with_mod.to_excel("revised_sb_repair.xlsx")
@@ -8829,7 +9787,8 @@ def create_service_bulletin(result: dict, output_excel: str):
         'sb_total_price' : 'Excluded [O&A] Total Price',
         'order no':'PO/Repair Tag',
         'repair code group & code' : 'Repair Code / Service Level',
-        'new_remark':'Comments'}, inplace=True)
+        'new_remark':'Comments',
+        }, inplace=True)
    
     #print(sb_df2_r.columns)
     #sb_df2_r = sb_df2_r[sb_df2_r["Excluded [O&A] Total Price"] > 0].drop_duplicates()
@@ -8849,8 +9808,7 @@ def create_service_bulletin(result: dict, output_excel: str):
     rep_df["Comments"] = (
         "OEM CAT " + rep_df["oem category"].apply(
             lambda x: str(int(x)) if pd.notnull(x) and str(x).strip() != "" and float(x).is_integer() else str(x) if pd.notnull(x) else ""
-        ) +
-        " / UAL CODE " + rep_df["ual code"].astype(str)
+        ).astype(str)  
     )
 
     rep_df.to_excel("Sb_before_concat_rep.xlsx", index=False)
@@ -8868,7 +9826,11 @@ def create_service_bulletin(result: dict, output_excel: str):
                                 'repair hours' : 'Hour / CRD',
                                 'irc description': 'Removal Cause',
                                 'repair code group & code' : 'Repair Code',
-                                'repair description' : 'Service', 'sb_x':'SB', 'sb description_y':'Description', 'category': 'SB Category'}, inplace=True)
+                                'repair description' : 'Service', 
+                                'sb_x':'SB', 
+                                'sb description_y':'Description', 
+                                'category': 'SB Category',
+                                }, inplace=True)
     # rep_df['Extended Price'] = rep_df['Unit Price'] * rep_df['Discount']
     # rep_df['Repair'] = (rep_df['Extended Price']) - (rep_df['Extended Price'] * rep_df['Discount'])  
     # rep_df['Repair'] = (rep_df['Unit Price'])        
@@ -8892,7 +9854,6 @@ def create_service_bulletin(result: dict, output_excel: str):
     rep_df['Labor'] = pd.NA
     rep_df["Material"] = pd.NA
     rep_df = rep_df[['Item (SD)','SB', 'Part Number','SB Category', 'Labor', 'Material', 'Repair', 'Comments']]
- 
     rep_df['Labor'] = rep_df['Labor'].fillna(0)
     rep_df['Material'] = rep_df['Material'].fillna(0)
     rep_df['Repair'] = rep_df['Repair'].fillna(0)
@@ -8925,7 +9886,7 @@ def create_service_bulletin(result: dict, output_excel: str):
         'Material': 'sum',
         'Labor': 'sum',
         'Repair': 'sum',
-        'Comments': 'first'      
+        'Comments': 'first'
     })
  
     overall_sb_grouped.rename(columns={'SB':'SB Number'}, inplace=True)
@@ -8975,9 +9936,55 @@ def format_row_as_currency(ws, row_num, start_col, end_col):
         if isinstance(cell.value, (int, float)):
             cell.number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
             cell.alignment = Alignment(horizontal="right", vertical="center")
+def get_adder_creep_data(result: dict, year):
+    year_col = str(year).strip().lower()
+    
+    # Load files
+    final_matl = pd.read_excel("final_summary_material.xlsx")
+    final_rep = pd.read_excel("final_summary_repair.xlsx")
+    final_vend = pd.read_excel("final_summary_vendor.xlsx")
+    
+    # Creep filter
+    creep_values = ['Creap 1 to 2', 'Creap 1 to 3']
+    
+    # Extract unique 'ata4' values from all dataframes
+    # We use a set to automatically handle uniqueness across all three sources
+    unq_wks = set()
+    for df in [final_matl, final_rep, final_vend]:
+        filtered = df[df["remarks"].isin(creep_values)]
+        if not filtered.empty:
+            unq_wks.update(filtered['ata4'].astype(str).unique())
+    
+    if not unq_wks:
+        return {}
 
+    creep_price_df = get_dataframe_by_file_and_sheet(
+        all_dataframes=result["dataframes"],
+        file_key="contract",
+        sheet_name_substring="workscope creep adder"
+    )
+    
+    # Convert all column names to string first, then strip and lower
+    creep_price_df.columns = [str(col).strip().lower() for col in creep_price_df.columns]
 
-def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
+    
+    # Extract the 4-digit ATA (e.g., 72-89 -> 7289)
+    extracted_ata = creep_price_df['ffp+price adders'].str.extract(r'^(\d{2})-(\d{2})').fillna('').sum(axis=1)
+    
+    # Create the module_key (last 2 digits + 'x')
+    creep_price_df['module_key'] = extracted_ata.str[-2:] + 'x'
+
+    # Filter rows based on the original 4-digit ATA matching your material list
+    mask = extracted_ata.isin(unq_wks)
+    filtered_df = creep_price_df[mask]
+
+    # Return map of {module_key: price}
+    return dict(zip(filtered_df['module_key'], filtered_df[year_col]))
+
+    
+    
+    
+def generate_cover_sheet(adder_creep_data: dict, output_path: str = "invoice_cover.xlsx", engine_workscope = "Engine Restoration"):
     wb = Workbook()
     ws = wb.active
 
@@ -9019,7 +10026,7 @@ def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
     ws.row_dimensions[25].height = 18
     ws.row_dimensions[26].height = 18
     ws.row_dimensions[27].height = 17
-    ws.row_dimensions[28].height = 7
+    ws.row_dimensions[28].height = 17
     ws.row_dimensions[29].height = 7
     ws.row_dimensions[30].height = 17
     ws.row_dimensions[31].height = 18
@@ -9029,7 +10036,8 @@ def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
     ws.row_dimensions[35].height = 18
     ws.row_dimensions[36].height = 18
     ws.row_dimensions[37].height = 17
-    ws.row_dimensions[38].height = 7
+    ws.row_dimensions[38].height = 17
+    ws.row_dimensions[38].height = 17
     ws.row_dimensions[39].height = 17
     ws.row_dimensions[40].height = 17
     ws.row_dimensions[41].height = 17
@@ -9343,7 +10351,7 @@ def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
     ws.append([])
 
     ws.merge_cells("B16:G16")
-    ws["B16"].value = "MFP"
+    ws["B16"].value = f"FFP Price for workscope {engine_workscope}"
     ws["B16"].fill = blue_fill
     ws["B16"].font = white_bold_font
     ws["B16"].alignment = left
@@ -9351,7 +10359,7 @@ def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
         for cell in row:
             cell.border = right_white_rest_black_border
 
-    ws["H16"].value = "=MFP!J2"
+    ws["H16"].value = "='Contract Pricing Terms'!E6"
     ws["H16"].fill = blue_fill
     ws["H16"].font = white_bold_font
     ws["H16"].number_format =  '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
@@ -9467,68 +10475,70 @@ def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
     ws["H25"].border = border
     ws["H25"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
+    # Scrap Repair
     ws.merge_cells("B26:G26")
-    ws["B26"].value = "Scrap Table"
+    ws["B26"].value = "Scrap - Repair"
     ws["B26"].font = norma_black_font
     ws["B26"].alignment = left
     for row in ws["B26:G26"]:
         for cell in row:
             cell.border = border
-
+ 
     ws["H26"].value = ""
     ws["H26"].font = norma_black_font
     ws["H26"].border = border
     ws["H26"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
-
+    
+    # Scrap Material
     ws.merge_cells("B27:G27")
-    ws["B27"].value = "Over and Above (exclusions) Total"
-    ws["B27"].fill = blue_fill
-    ws["B27"].font = white_bold_font
+    ws["B27"].value = "Scrap - Material"
+    ws["B27"].font = norma_black_font
     ws["B27"].alignment = left
     for row in ws["B27:G27"]:
         for cell in row:
-            cell.border = right_white_rest_black_border
-
-    ws["H27"].value = "=SUM(H19:H26)"
-    ws["H27"].fill = blue_fill
-    ws["H27"].font = white_bold_font
-    ws["H27"].border = left_white_rest_black_border
+            cell.border = border
+    
+    ws["H27"].value = ""
+    ws["H27"].font = norma_black_font
+    ws["H27"].border = border
     ws["H27"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    ws.merge_cells("B28:H29")
-    ws["B28"].value = ""
-    for row in ws["B28:H29"]:
+    ws.merge_cells("B28:G28")
+    ws["B28"].value = "Over and Above (exclusions) Total"
+    ws["B28"].fill = blue_fill
+    ws["B28"].font = white_bold_font
+    ws["B28"].alignment = left
+    for row in ws["B28:G28"]:
+        for cell in row:
+            cell.border = right_white_rest_black_border
+
+    ws["H28"].value = "=SUM(H19:H27)"
+    ws["H28"].fill = blue_fill
+    ws["H28"].font = white_bold_font
+    ws["H28"].border = left_white_rest_black_border
+    ws["H28"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+
+    ws.merge_cells("B29:H30")
+    ws["B29"].value = ""
+    for row in ws["B29:H30"]:
         for cell in row:
             cell.border = border
 
-    ws.merge_cells("B30:G30")
-    ws["B30"].value = "Other"
-    ws["B30"].fill = blue_fill
-    ws["B30"].font = white_bold_font
-    ws["B30"].alignment = left
-    for row in ws["B30:G30"]:
-        for cell in row:
-            cell.border = right_white_rest_black_border
-
-    ws["H30"].value = ""
-    ws["H30"].fill = blue_fill
-    ws["H30"].border = left_white_rest_black_border
-
     ws.merge_cells("B31:G31")
-    ws["B31"].value = "TAT Penalty"
-    ws["B31"].font = norma_black_font
+    ws["B31"].value = "Other"
+    ws["B31"].fill = blue_fill
+    ws["B31"].font = white_bold_font
     ws["B31"].alignment = left
     for row in ws["B31:G31"]:
         for cell in row:
-            cell.border = border
+            cell.border = right_white_rest_black_border
 
     ws["H31"].value = ""
-    ws["H31"].font = norma_black_font
-    ws["H31"].border = border
-    ws["H31"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    ws["H31"].fill = blue_fill
+    ws["H31"].border = left_white_rest_black_border
 
     ws.merge_cells("B32:G32")
-    ws["B32"].value = "EGT margin"
+    ws["B32"].value = "TAT Penalty"
     ws["B32"].font = norma_black_font
     ws["B32"].alignment = left
     for row in ws["B32:G32"]:
@@ -9541,7 +10551,7 @@ def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
     ws["H32"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
     ws.merge_cells("B33:G33")
-    ws["B33"].value = "LLP Service Credit (Escalated per schedule 3)"
+    ws["B33"].value = "EGT margin"
     ws["B33"].font = norma_black_font
     ws["B33"].alignment = left
     for row in ws["B33:G33"]:
@@ -9552,98 +10562,134 @@ def generate_cover_sheet(output_path: str = "invoice_cover.xlsx"):
     ws["H33"].font = norma_black_font
     ws["H33"].border = border
     ws["H33"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
-
+    
     ws.merge_cells("B34:G34")
-    ws["B34"].value = "Transportation Credit"
+    ws["B34"].value = "LLP Service Credit (Escalated per schedule 3)"
     ws["B34"].font = norma_black_font
     ws["B34"].alignment = left
     for row in ws["B34:G34"]:
         for cell in row:
             cell.border = border
-
+          
     ws["H34"].value = ""
     ws["H34"].font = norma_black_font
     ws["H34"].border = border
     ws["H34"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    
+    row_idx = 35
 
-    ws.merge_cells("B35:G35")
-    ws["B35"].value = "Progress Invoice"
-    ws["B35"].font = norma_black_font
-    ws["B35"].alignment = left
-    for row in ws["B35:G35"]:
+    # Loop through dynamic creep data
+    for module, price in adder_creep_data.items():
+        print(module, price)
+        ws.merge_cells(f"B{row_idx}:G{row_idx}")
+        ws[f"B{row_idx}"].value = f"FFP Workscope Upgrade - {module} Escalation"
+        ws[f"B{row_idx}"].font = norma_black_font
+        ws[f"H{row_idx}"].value = price
+        ws[f"B{row_idx}"].alignment = left
+        ws[f"H{row_idx}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+        ws[f"H{row_idx}"].font = norma_black_font
+        for row in ws[f"B{row_idx}:G{row_idx}"]:
+            for cell in row:
+                cell.border = border
+        ws[f"H{row_idx}"].border = border
+        row_idx += 1  # Move to the next row for the next module or the next section  
+
+    # Transportation Credit
+    ws.merge_cells(f"B{row_idx}:G{row_idx}")
+    ws[f"B{row_idx}"].value = "Transportation Credit"
+    ws[f"B{row_idx}"].font = norma_black_font
+    ws[f"B{row_idx}"].alignment = left
+    for row in ws[f"B{row_idx}:G{row_idx}"]:
         for cell in row:
             cell.border = border
+            
+    ws[f"H{row_idx}"].value = ""
+    ws[f"H{row_idx}"].border = border
+    ws[f"H{row_idx}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    row_idx += 1
 
-    ws["H35"].value = ""
-    ws["H35"].font = norma_black_font
-    ws["H35"].border = border
-    ws["H35"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
-
-    ws.merge_cells("B36:G36")
-    ws["B36"].value = "Initial Invoice"
-    ws["B36"].font = norma_black_font
-    ws["B36"].alignment = left
-    for row in ws["B36:G36"]:
+    # Progress Invoice
+    ws.merge_cells(f"B{row_idx}:G{row_idx}")
+    ws[f"B{row_idx}"].value = "Transportation Credit"
+    ws[f"B{row_idx}"].font = norma_black_font
+    ws[f"B{row_idx}"].alignment = left
+    for row in ws[f"B{row_idx}:G{row_idx}"]:
         for cell in row:
             cell.border = border
+    ws[f"H{row_idx}"].value = ""
+    ws[f"H{row_idx}"].border = border
+    ws[f"H{row_idx}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    row_idx += 1
 
-    ws["H36"].value = ""
-    ws["H36"].font = norma_black_font
-    ws["H36"].border = border
-    ws["H36"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    # Initial Invoice
+    ws.merge_cells(f"B{row_idx}:G{row_idx}")
+    ws[f"B{row_idx}"].value = "Progress Invoice"
+    ws[f"B{row_idx}"].font = norma_black_font
+    ws[f"B{row_idx}"].alignment = left
+    for row in ws[f"B{row_idx}:G{row_idx}"]:
+        for cell in row:
+            cell.border = border
+    ws[f"H{row_idx}"].value = ""
+    ws[f"H{row_idx}"].border = border
+    ws[f"H{row_idx}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    row_idx += 1
 
-    ws.merge_cells("B37:G37")
-    ws["B37"].value = "Other Total"
-    ws["B37"].fill = blue_fill
-    ws["B37"].font = white_bold_font
-    ws["B37"].alignment = left
-    for row in ws["B37:G37"]:
+    # Other Total (Summing from B31 to the row just before this one)
+    ws.merge_cells(f"B{row_idx}:G{row_idx}")
+    ws[f"B{row_idx}"].value = "Other Total"
+    ws[f"B{row_idx}"].fill = blue_fill
+    ws[f"B{row_idx}"].font = white_bold_font
+    ws[f"B{row_idx}"].alignment = left
+    for row in ws[f"B{row_idx}:G{row_idx}"]:
+        for cell in row:
+            cell.border = border
+   
+    ws[f"H{row_idx}"].value = f"=SUM(H31:H{row_idx-1})"
+    ws[f"H{row_idx}"].fill = blue_fill
+    ws[f"H{row_idx}"].font = white_bold_font
+    ws[f"H{row_idx}"].border = left_white_rest_black_border
+    ws[f"H{row_idx}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    other_total_row = row_idx
+    row_idx += 1
+
+    # Spacer Row
+    ws.merge_cells(f"B{row_idx}:G{row_idx}")
+    for row in ws[f"B{row_idx}:G{row_idx}"]:
+        for cell in row:
+            cell.border = border
+    ws[f"H{row_idx}"].border = border
+    row_idx += 1
+
+    # Grand Total
+    ws.merge_cells(f"B{row_idx}:G{row_idx}")
+    ws[f"B{row_idx}"].value = "Grand Total"
+    ws[f"B{row_idx}"].fill = blue_fill
+    ws[f"B{row_idx}"].font = white_bold_font
+    ws[f"B{row_idx}"].alignment = left
+    for row in ws[f"B{row_idx}:G{row_idx}"]:
         for cell in row:
             cell.border = right_white_rest_black_border
 
-    ws["H37"].value = "=SUM(H31:H36)"
-    ws["H37"].fill = blue_fill
-    ws["H37"].font = white_bold_font
-    ws["H37"].border = left_white_rest_black_border
-    ws["H37"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    ws[f"H{row_idx}"].value = f"=H16+H28+H{other_total_row}"
+    ws[f"H{row_idx}"].fill = blue_fill
+    ws[f"H{row_idx}"].font = white_bold_font
+    ws[f"H{row_idx}"].border = left_white_rest_black_border
+    ws[f"H{row_idx}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    row_idx += 2 # Leave one empty row
 
-    ws.merge_cells("B38:G38")
-    ws["B38"].value = ""
-    for row in ws["B38:G38"]:
-        for cell in row:
-            cell.border = border
-
-    ws["H38"].value = ""
-    ws["H38"].border = border
-
-    ws.merge_cells("B39:G39")
-    ws["B39"].value = "Grand Total"
-    ws["B39"].fill = blue_fill
-    ws["B39"].font = white_bold_font
-    ws["B39"].alignment = left
-    for row in ws["B39:G39"]:
-        for cell in row:
-            cell.border = right_white_rest_black_border
-
-    ws["H39"].value = "=H16+H27+H37"
-    ws["H39"].fill = blue_fill
-    ws["H39"].font = white_bold_font
-    ws["H39"].border = left_white_rest_black_border
-    ws["H39"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
-
-    # Leave row 40 empty
-    ws.append([])
-
-    ws.merge_cells("B41:H41")
-    ws["B41"].value = "***All Values are in US Dollars***"
-    ws["B41"].font = black_bold_font
-    ws["B41"].alignment = center
-    for row in ws["B41:H41"]:
+    # Disclaimer
+    ws.merge_cells(f"B{row_idx}:H{row_idx}")
+    ws[f"B{row_idx}"].value = "***All Values are in US Dollars***"
+    ws[f"B{row_idx}"].font = black_bold_font
+    ws[f"B{row_idx}"].alignment = center
+    for row in ws[f"B{row_idx}:H{row_idx}"]:
         for cell in row:
             cell.border = thick_black_border
 
     wb.save(output_path)
     # print(f"[INFO] ✅ COVER Sheet invoice saved at: {output_path}")
+    
+    
 
 
 def apply_actual_price_formulas_table(ws, start_row, end_row, start_col, end_col, flag):
@@ -10711,21 +11757,22 @@ def fill_qec_lru_replacement_sheet(invoice_path, new_qec_name_rep, metadata_qec)
         
         apply_arithmetic_formula(
             ws=ws, start_row=start_row_2, start_col=start_col_2, end_col=end_col_2,
-            formula_str='=IF(discount_$="",(extended_price),(extended_price)-(discount_$))',
-            input_col_headers=['extended_price','discount_$'],
+            # formula_str='=IF(discount_$="",(extended_price),(extended_price)-(discount_$))',
+            formula_str='=(extended_price) - (discount_$) + (handling_fee_price)',
+            input_col_headers=['extended_price','discount_$', 'handling_fee_price'],
             mode='horizontal', output_col_name='excluded_[o&a]_total_price'
         )
         
 
-        col_index_of_total_price = 13
+        col_index_of_total_price = 15
         col_letter = get_column_letter(col_index_of_total_price)
         output_cell = f"{col_letter}{end_row_2+1}"
 
         apply_arithmetic_formula(
             ws=ws,
             start_row=start_row_2,
-            start_col=13,
-            end_col=13,
+            start_col=15,
+            end_col=15,
             formula_str="sum(excluded_[o&a]_total_price)",
             input_col_headers=['excluded_[o&a]_total_price'],
             mode='vertical',
@@ -10743,7 +11790,7 @@ def fill_qec_lru_replacement_sheet(invoice_path, new_qec_name_rep, metadata_qec)
         apply_number_format_by_column_name(ws, header_row=start_row_2, start_row=start_row_2+1, end_row=end_row_2, target_col_name="Excluded [O&A] Total Price")
         
         sub_total_2_row_idx = end_row_2 + 1
-        sub_total_2_col_idx = 13   # only if Excluded [O&A] is column 13 in Repair
+        sub_total_2_col_idx = 15   # only if Excluded [O&A] is column 13 in Repair
         col_letter_sub_total_2 = get_column_letter(sub_total_2_col_idx)
         
         sub_total_2_cell = ws.cell(row=sub_total_2_row_idx, column=sub_total_2_col_idx)
@@ -10812,21 +11859,23 @@ def fill_qec_lru_replacement_sheet(invoice_path, new_qec_name_rep, metadata_qec)
         
         apply_arithmetic_formula(
             ws=ws, start_row=start_row_2, start_col=start_col_2, end_col=end_col_2,
-            formula_str='=IF(discount_$="",(extended_price),(extended_price)-(discount_$))',
-            input_col_headers=['extended_price','discount_$'],
+            # formula_str='=IF(discount_$="",(extended_price),(extended_price)-(discount_$))',
+            # input_col_headers=['extended_price','discount_$'],
+            formula_str='=(extended_price) - (discount_$) + (handling_fee_price)',
+            input_col_headers=['extended_price','discount_$', 'handling_fee_price'],
             mode='horizontal', output_col_name='excluded_[o&a]_total_price'
         )
         
 
-        col_index_of_total_price = 13
+        col_index_of_total_price = 15
         col_letter = get_column_letter(col_index_of_total_price)
         output_cell = f"{col_letter}{end_row_2+1}"
 
         apply_arithmetic_formula(
             ws=ws,
             start_row=start_row_2,
-            start_col=13,
-            end_col=13,
+            start_col=15,
+            end_col=15,
             formula_str="sum(excluded_[o&a]_total_price)",
             input_col_headers=['excluded_[o&a]_total_price'],
             mode='vertical',
@@ -10844,7 +11893,7 @@ def fill_qec_lru_replacement_sheet(invoice_path, new_qec_name_rep, metadata_qec)
         apply_number_format_by_column_name(ws, header_row=start_row_2, start_row=start_row_2+1, end_row=end_row_2, target_col_name="Excluded [O&A] Total Price")
         
         sub_total_2_row_idx = end_row_2 + 1
-        sub_total_2_col_idx = 13   # only if Excluded [O&A] is column 13 in Repair
+        sub_total_2_col_idx = 15   # only if Excluded [O&A] is column 13 in Repair
         col_letter_sub_total_2 = get_column_letter(sub_total_2_col_idx)
         
         sub_total_2_cell = ws.cell(row=sub_total_2_row_idx, column=sub_total_2_col_idx)
@@ -10893,6 +11942,508 @@ def fill_qec_lru_replacement_sheet(invoice_path, new_qec_name_rep, metadata_qec)
 
     wb.save(invoice_path)
     print(f"[INFO] ✅ QEC-LRU-ACC sheet filled and saved to {invoice_path}")
+
+
+
+
+def merge_same_value_cells(ws, start_row, end_row, col_map, target_columns, key_column_name):
+    from openpyxl.utils import get_column_letter
+ 
+    key_col = col_map[key_column_name]
+ 
+    current_start = start_row + 1
+    prev_value = ws.cell(row=current_start, column=key_col).value
+ 
+    for row in range(start_row + 2, end_row + 2):  # +2 to include last group
+        curr_value = ws.cell(row=row, column=key_col).value if row <= end_row else None
+ 
+        if curr_value != prev_value:
+            group_end = row - 1
+ 
+            # Merge only if more than 1 row
+            if group_end > current_start:
+                for col_name in target_columns:
+                    col_idx = col_map[col_name]
+                    col_letter = get_column_letter(col_idx)
+ 
+                    merge_range = f"{col_letter}{current_start}:{col_letter}{group_end}"
+                    ws.merge_cells(merge_range)
+ 
+                    # Center align merged cell
+                    cell = ws.cell(row=current_start, column=col_idx)
+                    cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+ 
+            # Move to next group
+            current_start = row
+            prev_value = curr_value
+
+
+def fill_scrap_exclusion_sheet(invoice_path, scrap_sheet_name, metadata_scrap):
+    # from openpyxl import load_workbook
+    # from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    # from openpyxl.drawing.image import Image
+    # from openpyxl.utils import get_column_letter
+ 
+    wb = load_workbook(invoice_path)
+    ws = wb[scrap_sheet_name]
+ 
+    # === Logo ===
+    img = Image('ge_new_logo.png')
+    img.height = int(0.56 * 96)
+    img.width = int(2.32 * 96)
+    ws.add_image(img, 'B1')
+ 
+    # =========================
+    # COLUMN WIDTHS (CUSTOM FOR SCRAP)
+    # =========================
+    widths = [
+        2, 12, 22, 24, 12, 20, 22, 18, 18, 18, 18, 20, 22, 22, 26, 30
+    ]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+ 
+    ws.sheet_view.showGridLines = False
+    ws.sheet_properties.tabColor = "8DC858"
+    ws.sheet_view.zoomScale = 80
+ 
+    # =========================
+    # STYLES
+    # =========================
+    title_font = Font(name='Arial', bold=True, color="000000", size=14)
+    blue_fill = PatternFill(start_color="050543", end_color="050543", fill_type="solid")
+    white_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+    normal_font = Font(name="Arial", size=11)
+ 
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    border = Border(left=Side(style='thin'), right=Side(style='thin'),
+                    top=Side(style='thin'), bottom=Side(style='thin'))
+ 
+    currency_fmt = '_($* #,##0_);_($* (#,##0);_(@_)'
+    percent_fmt = '0%'
+ 
+    # =========================
+    # HELPER: GET COL INDEX
+    # =========================
+    def get_col_map(header_row, start_col, end_col):
+        col_map = {}
+        for col in range(start_col, end_col + 1):
+            val = ws.cell(row=header_row, column=col).value
+            if val:
+                col_map[val.strip()] = col
+        return col_map
+ 
+    # =========================
+    # TABLE 1 → MATERIAL
+    # =========================
+    t1 = metadata_scrap[0]
+    sr, er = t1["start_row"], t1["end_row"]
+    sc, ec = t1["start_col"], t1["end_col"]
+ 
+    # Header styling
+    for col in range(sc, ec + 1):
+        cell = ws.cell(row=sr, column=col)
+        cell.fill = blue_fill
+        cell.font = white_font
+        cell.alignment = center
+        cell.border = border
+ 
+    col_map = get_col_map(sr, sc, ec)
+ 
+    # Data styling
+    for row in range(sr + 1, er + 1):
+        for col in range(sc, ec + 1):
+            c = ws.cell(row=row, column=col)
+            c.font = normal_font
+            c.border = border
+            c.alignment = center
+ 
+    # -------------------------
+    # FORMULAS (MATERIAL)
+    # -------------------------
+    for r in range(sr + 1, er + 1):
+        QPE = get_column_letter(col_map['QPE'])
+        pct = get_column_letter(col_map['% Material Included under Exclusion Table'])
+        qty_inc = get_column_letter(col_map['Qty Material Included under Exclusion Table'])
+        total_qty = get_column_letter(col_map['Total Qty Replaced'])
+        qty_new = get_column_letter(col_map['Material Type Qty New'])
+        unit_price = get_column_letter(col_map['Unit Price CLP$'])
+        handling = get_column_letter(col_map['Handling Fee Price'])
+        total_price = get_column_letter(col_map['Total Price'])
+        sum_price = get_column_letter(col_map['Sum of Price'])
+        included = get_column_letter(col_map['Included Price'])
+        excluded = get_column_letter(col_map['Excluded [O&A] Price'])
+        desc = get_column_letter(col_map['Part Description'])
+ 
+        # Qty Included
+        ws[f"{qty_inc}{r}"] = f"={QPE}{r}*{pct}{r}"
+ 
+        # Total Price
+        # ws[f"{total_price}{r}"] = f"=({qty_new}{r}*{unit_price}{r})+{handling}{r}-(({qty_new}{r}*{unit_price}{r})*5%)"
+        ws[f"{total_price}{r}"] = f"=IF(OR({handling}{r}=0,ISBLANK({handling}{r})),({qty_new}{r}*{unit_price}{r})+{handling}{r}-(({qty_new}{r}*{unit_price}{r})*5%),{handling}{r})"
+ 
+        # Sum of Price (SUMIF)
+        ws[f"{sum_price}{r}"] = (
+            f"=SUMIF({desc}{sr+1}:{desc}{er},{desc}{r},{total_price}{sr+1}:{total_price}{er})"
+        )
+ 
+        # Included Price
+        ws[f"{included}{r}"] = (
+            f"=IF({total_qty}{r}>{qty_inc}{r},"
+            f"({qty_inc}{r}/{total_qty}{r})*{sum_price}{r},"
+            f"{sum_price}{r})"
+        )
+ 
+        # Excluded Price
+        ws[f"{excluded}{r}"] = f"={sum_price}{r}-{included}{r}"
+    
+    merge_same_value_cells(
+        ws=ws,
+        start_row=sr,
+        end_row=er,
+        col_map=col_map,
+        key_column_name='Part Description',
+        target_columns=[
+            
+            'QPE',
+            '% Material Included under Exclusion Table',
+            'Qty Material Included under Exclusion Table',
+            'Total Qty Replaced',
+            'Sum of Price',
+            'Included Price',
+            'Excluded [O&A] Price'
+        ]
+    )
+
+    # # Subtotal
+    # sub1_row = er + 1
+    # total_price_col_letter = get_column_letter(col_map['Total Price'])
+    # ws[f"{total_price_col_letter}{sub1_row}"] = f"=SUM({total_price_col_letter}{sr+1}:{total_price_col_letter}{er})"
+    sub1_row = er + 1
+ 
+    sum_price_col = get_column_letter(col_map['Sum of Price'])
+    included_col = get_column_letter(col_map['Included Price'])
+    excluded_col = get_column_letter(col_map['Excluded [O&A] Price'])
+    
+    # Label
+    ws[f"{sum_price_col}{sub1_row}"] = "Sub Total"
+    
+    # Values
+    ws[f"{included_col}{sub1_row}"] = f"=SUM({included_col}{sr+1}:{included_col}{er})"
+    ws[f"{excluded_col}{sub1_row}"] = f"=SUM({excluded_col}{sr+1}:{excluded_col}{er})"
+    
+    # Style (same as header)
+    for col in [col_map['Sum of Price'], col_map['Included Price'], col_map['Excluded [O&A] Price']]:
+        cell = ws.cell(row=sub1_row, column=col)
+        cell.font = white_font
+        cell.fill = blue_fill
+        cell.alignment = center
+        cell.border = border
+
+    # Apply percentage format
+    pct_col_idx = col_map['% Material Included under Exclusion Table']
+ 
+    for r in range(sr + 1, er + 1):
+        cell = ws.cell(row=r, column=pct_col_idx)
+        if cell.value is not None:
+            try:
+                cell.value = cell.value / 100
+            except:
+                pass
+        cell.number_format = '0%'
+    
+ 
+    # =========================
+    # TABLE 2 → REPAIR
+    # =========================
+    t2 = metadata_scrap[1]
+    sr2, er2 = t2["start_row"], t2["end_row"]
+    sc2, ec2 = t2["start_col"], t2["end_col"]
+    price_from_data = t2.get("price_from_data", [])
+ 
+    for col in range(sc2, ec2 + 1):
+        c = ws.cell(row=sr2, column=col)
+        c.fill = blue_fill
+        c.font = white_font
+        c.alignment = center
+        c.border = border
+ 
+    col_map2 = get_col_map(sr2, sc2, ec2)
+ 
+    for r in range(sr2 + 1, er2 + 1):
+        data_idx = r - (sr2 + 1)
+        for col in range(sc2, ec2 + 1):
+            c = ws.cell(row=r, column=col)
+            c.font = normal_font
+            c.border = border
+            c.alignment = center
+ 
+        QPE = get_column_letter(col_map2['QPE'])
+        pct = get_column_letter(col_map2['% Repair Included under Exclusion Table'])
+        qty_inc = get_column_letter(col_map2['Qty Repair Included under Exclusion Table'])
+        total_qty = get_column_letter(col_map2['Total Qty Repaired'])
+        repair_price = get_column_letter(col_map2['Repair Price'])
+        discount = get_column_letter(col_map2['Discount'])
+        total_price = get_column_letter(col_map2['Total Price'])
+        sum_price = get_column_letter(col_map2['Sum of Price'])
+        included = get_column_letter(col_map2['Included Price'])
+        excluded = get_column_letter(col_map2['Excluded [O&A] Price'])
+        desc = get_column_letter(col_map2['Part Description'])
+ 
+        # Qty Included
+        ws[f"{qty_inc}{r}"] = f"={QPE}{r}*{pct}{r}"
+ 
+        total_qty_lookup = f"LOOKUP(2,1/({total_qty}{sr2+1}:{total_qty}{r}<>\"\"),{total_qty}{sr2+1}:{total_qty}{r})"
+ 
+        # Discount
+        row_price_from = price_from_data[data_idx] if data_idx < len(price_from_data) else ""
+        
+        if row_price_from == "CRD":
+            ws[f"{discount}{r}"] = f"={repair_price}{r}*{total_qty_lookup}*20%"
+        else:
+            ws[f"{discount}{r}"] = 0
+    
+        # Total Price
+        ws[f"{total_price}{r}"] = (
+            f"=({repair_price}{r}*{total_qty_lookup})-{discount}{r}"
+        )
+ 
+        # Sum of Price
+        ws[f"{sum_price}{r}"] = (
+            f"=SUMIF({desc}{sr2+1}:{desc}{er2},{desc}{r},{total_price}{sr2+1}:{total_price}{er2})"
+        )
+ 
+        # Included Price
+        ws[f"{included}{r}"] = (
+            f"=IF({total_qty}{r}>{qty_inc}{r},"
+            f"({qty_inc}{r}/{total_qty}{r})*{sum_price}{r},"
+            f"{sum_price}{r})"
+        )
+ 
+        # Excluded Price
+        ws[f"{excluded}{r}"] = f"={sum_price}{r}-{included}{r}"
+    
+    merge_same_value_cells(
+        ws=ws,
+        start_row=sr2,
+        end_row=er2,
+        col_map=col_map2,
+        key_column_name='Part Description',
+        target_columns=[
+            'QPE',
+            '% Repair Included under Exclusion Table',
+            'Qty Repair Included under Exclusion Table',
+            'Total Qty Repaired',
+            'Sum of Price',
+            'Included Price',
+            'Excluded [O&A] Price'
+        ]
+    )
+
+    # sub2_row = er2 + 1
+    # total_price_col_letter2 = get_column_letter(col_map2['Total Price'])
+    # ws[f"{total_price_col_letter2}{sub2_row}"] = f"=SUM({total_price_col_letter2}{sr2+1}:{total_price_col_letter2}{er2})"
+    sub2_row = er2 + 1
+ 
+    sum_price_col2 = get_column_letter(col_map2['Sum of Price'])
+    included_col2 = get_column_letter(col_map2['Included Price'])
+    excluded_col2 = get_column_letter(col_map2['Excluded [O&A] Price'])
+    
+    ws[f"{sum_price_col2}{sub2_row}"] = "Sub Total"
+    
+    ws[f"{included_col2}{sub2_row}"] = f"=SUM({included_col2}{sr2+1}:{included_col2}{er2})"
+    ws[f"{excluded_col2}{sub2_row}"] = f"=SUM({excluded_col2}{sr2+1}:{excluded_col2}{er2})"
+    
+    for col in [col_map2['Sum of Price'], col_map2['Included Price'], col_map2['Excluded [O&A] Price']]:
+        cell = ws.cell(row=sub2_row, column=col)
+        cell.font = white_font
+        cell.fill = blue_fill
+        cell.alignment = center
+        cell.border = border
+
+    # Apply percentage format
+    pct_col_idx = col_map2['% Repair Included under Exclusion Table']
+ 
+    for r in range(sr2 + 1, er2 + 1):
+        cell = ws.cell(row=r, column=pct_col_idx)
+        if cell.value is not None:
+            try:
+                cell.value = cell.value / 100
+            except:
+                pass
+        cell.number_format = '0%'
+ 
+    # =========================
+    # TITLES + GRAND TOTAL
+    # =========================
+    ws["E3"] = "Material"
+    ws["E3"].font = title_font
+    ws["E3"].alignment = center
+ 
+    ws.cell(row=sr2 - 2, column=5, value="Repair").font = title_font
+ 
+    ws["I3"] = "Grand Total"
+    ws["I3"].font = white_font
+    ws["I3"].fill = blue_fill
+    ws["I3"].alignment = center
+ 
+    ws["J1"] = f"={excluded_col}{sub1_row}"
+    ws["J1"].font = white_font
+    ws["J1"].fill = blue_fill
+    ws["J1"].alignment = center
+
+    ws["J2"] = f"={excluded_col2}{sub2_row}"
+    ws["J2"].font = white_font
+    ws["J2"].fill = blue_fill
+    ws["J2"].alignment = center
+
+    ws["J3"] = f"=SUM(J1,J2)"
+    ws["J3"].font = white_font
+    ws["J3"].fill = blue_fill
+    ws["J3"].alignment = center
+ 
+    wb.save(invoice_path)
+    print(f"[INFO] ✅ Scrap sheet created: {invoice_path}")
+
+
+def fill_contract_pricing_terms_sheet(invoice_path, sheet_name, metadata, escalation_year = '2025'):
+    wb = load_workbook(invoice_path)
+    ws = wb[sheet_name]
+ 
+    # === Logo ===
+    img = Image('ge_new_logo.png')
+    img.height = int(0.56 * 96)
+    img.width = int(2.32 * 96)
+    ws.add_image(img, 'B1')
+ 
+    # === Column Widths (custom for this sheet) ===
+    ws.column_dimensions['A'].width = 2
+    ws.column_dimensions['B'].width = 35   # Bucket
+    ws.column_dimensions['C'].width = 20   # Material Type
+    ws.column_dimensions['D'].width = 40   # Guideline
+    ws.column_dimensions['E'].width = 18   # Amount
+    ws.column_dimensions['F'].width = 14   # Discount %
+    ws.column_dimensions['G'].width = 16   # Handling Fee %
+    ws.column_dimensions['H'].width = 28   # Handling Fee cap per part
+    ws.column_dimensions['I'].width = 30   # Handling Fee cap per set
+ 
+    ws.sheet_view.showGridLines = False
+    ws.sheet_properties.tabColor = "8DC858"
+    ws.sheet_view.zoomScale = 85
+ 
+    # === Styles ===
+    title_font = Font(name='Arial', bold=True, color="000000", size=14)
+    blue_fill = PatternFill(start_color="050543", end_color="050543", fill_type="solid")
+    white_bold_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+    normal_font = Font(name="Arial", size=11)
+ 
+    center = Alignment(horizontal="center", vertical="center", wrap_text=False)
+    left = Alignment(horizontal="left", vertical="center", wrap_text=False)
+ 
+    border = Border(
+        left=Side(style='thin'),
+        right=Side(style='thin'),
+        top=Side(style='thin'),
+        bottom=Side(style='thin')
+    )
+ 
+    # === Table Metadata ===
+    t1 = metadata[0]
+    start_row = t1["start_row"]
+    end_row = t1["end_row"]
+    start_col = t1["start_col"]
+    end_col = t1["end_col"]
+ 
+    header_row = start_row
+    data_row_start = start_row + 1
+    data_row_end = end_row
+
+
+    # === Insert Escalation Year Row ===
+    ws.insert_rows(start_row)
+    
+    # Update references after row shift
+    header_row = start_row + 1
+    data_row_start = header_row + 1
+    data_row_end = end_row + 1  # shift due to inserted row
+    
+    num_cols = end_col - start_col + 1
+    
+    # Merge from first column to second last column
+    ws.merge_cells(
+        start_row=start_row,
+        start_column=start_col,
+        end_row=start_row,
+        end_column=end_col - 1
+    )
+    
+    # === Escalation Label Cell ===
+    esc_cell = ws.cell(row=start_row, column=start_col)
+    esc_cell.value = "Escalation Year"
+    esc_cell.font = white_bold_font
+    esc_cell.alignment = Alignment(horizontal="center", vertical="center")
+    
+    # Dark blue fill (same as header)
+    esc_cell.fill = blue_fill
+    esc_cell.border = border
+    
+    # === Year Value Cell (last column) ===
+    year_cell = ws.cell(row=start_row, column=end_col)
+    year_cell.value = escalation_year   # <-- pass this as parameter
+    year_cell.font = white_bold_font
+    year_cell.alignment = Alignment(horizontal="center", vertical="center")
+    
+    # Light blue fill (#00B0F0)
+    light_blue_fill = PatternFill(start_color="00B0F0", end_color="00B0F0", fill_type="solid")
+    year_cell.fill = light_blue_fill
+    year_cell.border = border
+
+
+ 
+    # === Header Styling ===
+    style_range(
+        ws,
+        header_row,
+        header_row,
+        start_col,
+        end_col,
+        font=white_bold_font,
+        fill=blue_fill,
+        align=center,
+        border=border
+    )
+ 
+    # === Column Formats Mapping ===
+    formats = {
+        "Amount": '_($* #,##0.00_);_($* (#,##0.00);_(@_)',
+        "Discount %": '0%',
+        "Handling Fee %": '0%',
+        "Handling Fee cap per part": '_($* #,##0_);_($* (#,##0);_(@_)',
+        "Handling Fee cap per set": '_($* #,##0_);_($* (#,##0);_(@_)'
+    }
+ 
+    # === Apply Styling + Formats ===
+    for col in range(start_col, end_col + 1):
+        header_val = ws.cell(row=header_row, column=col).value
+        header_val = header_val.strip() if header_val else ""
+ 
+        number_format = formats.get(header_val, None)
+ 
+        for row in range(data_row_start, data_row_end + 1):
+            cell = ws.cell(row=row, column=col)
+            cell.font = normal_font
+            cell.alignment = left if header_val == "Guideline" else center
+            cell.border = border
+ 
+            if number_format:
+                cell.number_format = number_format
+ 
+    # === Title ===
+    # ws["E3"].value = "Contract Pricing Terms"
+    # ws["E3"].font = title_font
+    # ws["E3"].alignment = center
+ 
+    wb.save(invoice_path)
+    print(f"[INFO] ✅ Contract Pricing Terms sheet created: {invoice_path}")
 
 
 
@@ -12551,7 +14102,7 @@ def to_number(x):
     try:    return float(s) if s not in {"", "-", ".", "-."} else 0.0
     except: return 0.0
 
-def write_cover_sheet_cost_items(actual_draft_invoice_path, mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum, o_and_above_total_sum_val, other_total_sum, grand_total_sum):
+def write_cover_sheet_cost_items(actual_draft_invoice_path, mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum, scrap_mat_sum, scrap_rep_sum, o_and_above_total_sum_val, other_total_sum, grand_total_sum, adder_creep_data):
 
     updated_wb = load_workbook(actual_draft_invoice_path, data_only=False)
     updated_cover_ws = updated_wb["Summary"]
@@ -12584,17 +14135,16 @@ def write_cover_sheet_cost_items(actual_draft_invoice_path, mat_sum_val, rep_sum
     updated_cover_ws["H25"].alignment = center
     updated_cover_ws["H25"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    updated_cover_ws["H26"] = "TBD" 
+    updated_cover_ws["H26"] = scrap_rep_sum 
     updated_cover_ws["H26"].alignment = center
     updated_cover_ws["H26"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    updated_cover_ws["H27"] = o_and_above_total_sum_val #"=SUM(H19:H25)" 
+    # updated_cover_ws["H27"] = o_and_above_total_sum_val #"=SUM(H19:H25)" 
+    updated_cover_ws["H27"] = scrap_mat_sum #"=SUM(H19:H25)" 
     updated_cover_ws["H27"].alignment = center
     updated_cover_ws["H27"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    updated_cover_ws["H31"] = "TBD" 
-    updated_cover_ws["H31"].alignment = center
-    updated_cover_ws["H31"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    
 
     updated_cover_ws["H32"] = "TBD" 
     updated_cover_ws["H32"].alignment = center
@@ -12603,26 +14153,43 @@ def write_cover_sheet_cost_items(actual_draft_invoice_path, mat_sum_val, rep_sum
     updated_cover_ws["H33"] = "TBD" 
     updated_cover_ws["H33"].alignment = center
     updated_cover_ws["H33"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
-
+    
     updated_cover_ws["H34"] = "TBD" 
     updated_cover_ws["H34"].alignment = center
     updated_cover_ws["H34"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    updated_cover_ws["H35"] = "TBD" 
-    updated_cover_ws["H35"].alignment = center
-    updated_cover_ws["H35"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    # Start point for the static rows after the creep items
+    current_row = 35 + len(adder_creep_data)
 
-    updated_cover_ws["H36"] = "TBD" 
-    updated_cover_ws["H36"].alignment = center
-    updated_cover_ws["H36"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    # H (current_row) -> Transportation Credit
+    updated_cover_ws[f"H{current_row}"] = "TBD" 
+    updated_cover_ws[f"H{current_row}"].alignment = center
+    updated_cover_ws[f"H{current_row}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    current_row += 1
 
-    updated_cover_ws["H37"] = other_total_sum #"=SUM(H31:H36)" 
-    updated_cover_ws["H37"].alignment = left
-    updated_cover_ws["H37"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    # H (current_row) -> Progress Invoice
+    updated_cover_ws[f"H{current_row}"] = "TBD" 
+    updated_cover_ws[f"H{current_row}"].alignment = center
+    updated_cover_ws[f"H{current_row}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    current_row += 1
 
-    updated_cover_ws["H39"] = grand_total_sum  #"=H16+H27+H37" 
-    updated_cover_ws["H39"].alignment = left
-    updated_cover_ws["H39"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    # H (current_row) -> Initial Invoice
+    updated_cover_ws[f"H{current_row}"] = "TBD" 
+    updated_cover_ws[f"H{current_row}"].alignment = center
+    updated_cover_ws[f"H{current_row}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    current_row += 1
+
+    # H (current_row) -> Other Total
+    updated_cover_ws[f"H{current_row}"] = other_total_sum 
+    updated_cover_ws[f"H{current_row}"].alignment = left
+    updated_cover_ws[f"H{current_row}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    current_row += 2 # Skip one row (equivalent to the spacer row 38)
+
+    # H (current_row) -> Grand Total
+    updated_cover_ws[f"H{current_row}"] = grand_total_sum  
+    updated_cover_ws[f"H{current_row}"].alignment = left
+    updated_cover_ws[f"H{current_row}"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+
 
     updated_wb.save(actual_draft_invoice_path)
     return actual_draft_invoice_path
@@ -12656,17 +14223,25 @@ def write_formulas_back(actual_draft_invoice_path):
     updated_cover_ws["H24"].alignment = left
     updated_cover_ws["H24"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    updated_cover_ws["H27"] = "=SUM(H19:H26)" 
-    updated_cover_ws["H27"].alignment = center
+    updated_cover_ws["H26"] = "='Scrap Table'!J2" 
+    updated_cover_ws["H26"].alignment = left
+    updated_cover_ws["H26"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+
+    updated_cover_ws["H27"] = "='Scrap Table'!J1" 
+    updated_cover_ws["H27"].alignment = left
     updated_cover_ws["H27"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    updated_cover_ws["H37"] = "=SUM(H31:H36)" 
-    updated_cover_ws["H37"].alignment = left
-    updated_cover_ws["H37"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    updated_cover_ws["H28"] = "=SUM(H19:H27)" 
+    updated_cover_ws["H28"].alignment = center
+    updated_cover_ws["H28"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    
+    updated_cover_ws["H38"] = "=SUM(H32:H37)" 
+    updated_cover_ws["H38"].alignment = left
+    updated_cover_ws["H38"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
-    updated_cover_ws["H39"] = "=H16+H27+H37" 
-    updated_cover_ws["H39"].alignment = left
-    updated_cover_ws["H39"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
+    updated_cover_ws["H40"] = "=H16+H28+H38" 
+    updated_cover_ws["H40"].alignment = left
+    updated_cover_ws["H40"].number_format = '_($* #,##0_);_($* (#,##0);_($* "-"??_);_(@_)'
 
     updated_wb.save(actual_draft_invoice_path)
     return actual_draft_invoice_path
@@ -12734,7 +14309,7 @@ def fill_cover_sheet(cover_page, result, labor_amount, new_parts_non_llp, new_pa
     work_performed_at = f"GE Celma Ltda\n356 Rua Alice Herve\nPetropolis - RJ\n25669-900BR\nTel No. - 55 24 2233-4000"
     foreign_aff_of = f"GE Engine Services, LLC\n1 Neumann Way\nCincinnati , OH 45215"
     send_pay_show = 'TBD'
-    ship_add = f"GE ENGINE SERVICES, LLC\nBLD 500, COLUMN K12 1\nNEUMANN WAY CINCINNATI\n45215, Ohio\nUSA"
+    ship_add = f"AVIANCA, INC.\nHANGAR 1 - AEROPUERTO EL DORADO SN\nBOGOTÁ\n11001, BOGOTA\nColombia"
     bill_add = "TBD"
     
     cust_name = filt_df[cust_name_col].iloc[0]
@@ -12818,7 +14393,7 @@ def create_sheets_from_range(input_path, output_path):
         ws = wb.active
  
         sheet_names = []
-        sheet_names.append("MFP")
+        # sheet_names.append("MFP")
         for row in range(20, 27):
             cell_value = ws[f'B{row}'].value
             if cell_value and isinstance(cell_value, str):
@@ -12988,143 +14563,4 @@ def write_single_df_to_excel(excel_path, target_sheet_name, df, start_row=1, gap
 
 
 
-def check_rbu_catlog(result: dict, main_df: pd.DataFrame, pipeline_type: str = "material") -> pd.DataFrame:
-    
-    print("\n===== RBU CATALOG CHECK START =====")
-    print(f"Main_df: {main_df.shape}")
-    main_df['a_srs_wo'] = main_df['a_srs_wo'].str.strip()
-    # --------------------------------------------------
-    # Step 1: Load FFPRBU data 
-    # --------------------------------------------------
-    ffprbu_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key="ffprbu",
-        sheet_name_substring="FFPRBU"
-    ).copy()
-    
-    ffprbu_df =  ffprbu_df.dropna(how='all')
-    ffprbu_df.columns = [col.strip().lower() for col in ffprbu_df.columns]
-    ffprbu_df.drop_duplicates(inplace=True)
-    ffprbu_df['a_srs_wo'] = ffprbu_df['a_srs_wo'].str.strip()
-    ffprbu_df.to_excel("ffprbu_df.xlsx", index=False)
-    
-    # --------------------------------------------------
-    # Step 2: Load RBUCAT data
-    # --------------------------------------------------
-    rbucat_df = get_dataframe_by_file_and_sheet(
-        all_dataframes=result["dataframes"],
-        file_key="rbucat",
-        sheet_name_substring="Engine"
-    ).copy()
-    # 1. Remove the first 1 rows
-    rbucat_df = rbucat_df.iloc[0:].reset_index(drop=True)
 
-    # 2. Make the new first row the header
-    rbucat_df.columns = rbucat_df.iloc[0]
-    rbucat_df = rbucat_df[1:]
-    
-    rbucat_df =  rbucat_df.dropna(how='all')
-    rbucat_df.drop_duplicates(inplace=True)
-    rbucat_df.columns = [str(col).strip().lower() for col in rbucat_df.columns]
-    rbucat_df.to_excel("rbucat_df.xlsx", index=False)
-    
-    # Keep only rows where profit is less than 0
-    rbucat_df = rbucat_df[rbucat_df['profit $'] < 0]
-
-    # Reset the index so it starts from 0 again
-    rbucat_df = rbucat_df.reset_index(drop=True)
-    
-    counts = rbucat_df ['pm order no.'].value_counts()
-    print(counts)
-
-    rbucat_df.to_excel("rbucat_neg_profit_df.xlsx", index=False)
-    
-    
-    # --------------------------------------------------------------
-    # Step 3: Create Remark col for RBU Catalog  and remark UNKNOWN 
-    # -------------------------------------------------------------
-    if pipeline_type == "material":
-        main_df["remark_rbu_catalog"] = "MATL UNKNOWN"
-    elif pipeline_type == "repair":
-        main_df["remark_rbu_catalog"] = "REPAIR UNKNOWN"
-    elif pipeline_type == "vendor":
-        main_df["remark_rbu_catalog"] = "VENDOR UNKNOWN"
-    else:
-        raise ValueError("Invalid pipeline_type")
-    
-    # -------------------------------------------------------------
-    # Step 4: Checking the corresponding part number in FFPRBU 
-    #         if present marking remark as Included
-    # -------------------------------------------------------------
-    main_df = main_df.merge(
-        ffprbu_df[['a_srs_wo', 'part_nbr']].rename(columns={"a_srs_wo": "a_srs_wo_rbu", 'part_nbr' : 'part_nbr_rbu' }),
-        left_on='a_srs_wo',
-        right_on='a_srs_wo_rbu',
-        how='left'
-    )
-    
-    main_df.loc[main_df['a_srs_wo_rbu'].notna(), 'remark_rbu_catalog'] = 'Included'
-    print(f"Shape after merging with FFPRBU : {main_df.shape}")
-    
-    
-    # --------------------------------------------------------------------
-    # Step 5: Parts not present in FFPRBU Checking the corresponding 
-    #         part number in  RBUCAT and if profit -ve mark it as Excluded
-    # --------------------------------------------------------------------
-    # Identify rows  marked as 'Included'
-    mask_present_ffprbu = (main_df['remark_rbu_catalog'] == 'Included')
-
-    main_df = main_df.merge(
-        rbucat_df[['part no.', 'pm order no.', 'profit $']].rename(columns={"part no.": "part_no_rbu_cat", "pm order no.":"pm_order_no", "profit $": "rbu_cat_profit"}),
-        left_on='a_srs_wo_rbu', 
-        right_on = "pm_order_no",
-        how='left'
-    )
-    
-    main_df.loc[mask_present_ffprbu & main_df['pm_order_no'].notna(), 'remark_rbu_catalog'] = 'Excluded'
-
-    print(f"Shape after merging with RBUCAT : {main_df.shape}")
-
-   
-    main_df.to_excel("rbu_catalog_final.xlsx", index=False)
-    
-    print("\n===== RBU CATALOG CHECK START =====")
-    
-    
-    # =========================================================
-    # main_srs = main_df['a_srs_wo'].unique()
-    # ffp_rbu_srs = ffprbu_df['a_srs_wo'].unique()
-    # for ele in main_srs:
-    #     print(ele)
-    #     if ele in ffp_rbu_srs:
-    #         print(f"========{ele}")
-    # ======================================================
-    # main_pn = main_df['part_nbr_x'].unique()
-    # ffp_rbu_pn = ffprbu_df['part_nbr'].unique()
-    # for ele in main_pn:
-    #     print(ele)
-    #     if ele in ffp_rbu_pn:
-    #         print(f"========{ele}")
-            
-    # ======================================================
-    
-    
- 
-
-    
-    
-    
-    # Checking what are the part number having -ve profit in rbucat file
-    ffe_rbu_cat_df = ffprbu_df.merge(
-        rbucat_df[['pm order no.', 'part no.', 'profit $']], 
-        left_on='a_srs_wo', 
-        right_on='pm order no.', 
-        how='inner'
-    )
-    ffe_rbu_cat_df.to_excel("ffe_rbu_cat_df.xlsx", index= False)
-
-    # 2. Clean up: Replace NaN (missing matches) with an empty string
-    # main_df['pn'] = main_df['pn'].fillna('')
-
-    # 3. Optional: Remove the extra 'a_srs_wo' column that merge adds
-    # main_df = main_df.drop(columns=['a_srs_wo'])
