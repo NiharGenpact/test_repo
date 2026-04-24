@@ -21,16 +21,13 @@ from invoice_creation_utils import (
     merge_billing_with_clp,
     compute_extended_price,
     apply_cost_category_flags, #
-    apply_module_identification,
     apply_discount_from_contract,
     compute_discount_amount,
-    process_to_bill_customer_material,
     apply_handling_fees,
     compute_total_price,
     compute_vendor_total_price,
     enrich_with_part_keywords,
     load_cleaned_eipc_dataframe,
-    enrich_with_ata,
     enrich_with_ata_long,
     assign_llp_flag,
     apply_llp_exclusion,
@@ -57,6 +54,8 @@ from invoice_creation_utils import (
     compare_excel_sheets_contains,
     create_in_scope,
     create_llp_replacement,
+    create_scrap_exclusion_sheet,
+    create_contract_pricing_terms_file,
     create_qec_lru,
     create_pma_der,
     create_missing_on_receipts,
@@ -65,6 +64,7 @@ from invoice_creation_utils import (
     create_service_bulletin,
 
     #Invoice UDFs
+    get_adder_creep_data,
     generate_cover_sheet,
     create_sheets_from_range,
     write_multiple_dfs_to_sheet_with_gap,
@@ -75,6 +75,8 @@ from invoice_creation_utils import (
     delete_empty_rows_and_return_metadata,
     fill_llp_replacement_sheet,
     fill_qec_lru_replacement_sheet,
+    fill_scrap_exclusion_sheet,
+    fill_contract_pricing_terms_sheet,
     fill_pma_der_sheet,
     fill_mor_sheet,
     fill_mat_sheet,
@@ -88,7 +90,11 @@ from invoice_creation_utils import (
     write_formulas_back,
     extract_inscope_outscope_cost,
     delete_empty_sheets,
-    check_rbu_catlog,
+    create_misc_data,
+    write_misc_df_with_gaps,
+    fill_misc_sheet,
+    create_fpla_and_labor_data,
+    fill_fpls_and_labor_sheet
 )
 
 from extract_used_llp_file import bake_formulas_and_remove_hidden_sheets_final
@@ -107,7 +113,9 @@ from s3connect import read_excel_from_s3, list_files_in_s3,save_excel_to_s3,s3_f
 from workscope_classify import (
     extract_customer_workscope_levels,
     resolve_matching_workscope,
-    resolve_matching_workscope_avianca,
+    get_latest_ffp_value,
+    detect_and_apply_adders,
+    check_and_apply_fpls
     # apply_scrap_exclusion,
 )
 
@@ -126,21 +134,13 @@ def run_material_pipeline(master_folder: str, result: dict, esn):
     print("\n=== === === === === === === Starting Material Pipeline...=== === === === === === ===")
  
     # === Step 1: Load CLP File and Merge with Billing ===
-    q_year, induction_date, cust_name, customer_first_word,q_year_g3, g3_date = extract_q_year_from_timeliness(result) 
-    # customer_df = extract_customer_workscope_levels(result)
-    # workscope = resolve_matching_workscope(customer_df,result)
-    workscope = resolve_matching_workscope_avianca(result)
-    print(workscope)
-    print(q_year_g3)
-
-    latest_clp_path = get_latest_clp_file(master_folder, q_year_g3, induction_date) #Identifying the latest CLP based on the given induction_date (file path)
+    q_year, induction_date, cust_name, customer_first_word,q_year_g3 = extract_q_year_from_timeliness(result) 
+    latest_clp_path = get_latest_clp_file(master_folder, q_year_g3) #Identifying the latest CLP based on the given induction_date (file path)
     
     latest_clp_df = read_excel_from_s3(latest_clp_path)
-    # clp_continuous_df = find_first_data_row_in_df(latest_clp_df, "price")
-    clp_continuous_df = find_first_data_row_in_df(latest_clp_df, "clp")
+    clp_continuous_df = find_first_data_row_in_df(latest_clp_df, "price")
 
-    clp_continuous_df = create_pn_clp_lookup_column(clp_continuous_df, "clp") # PN, PK CLP
-    print(clp_continuous_df)
+    clp_continuous_df = create_pn_clp_lookup_column(clp_continuous_df) # PN, PK CLP
     
     # === Step 2: Merge with Billing and Compute Extended Price ===
     pipeline_type = "material"
@@ -152,83 +152,64 @@ def run_material_pipeline(master_folder: str, result: dict, esn):
 
     # === Step 3: Apply Cost Category and Discounts ===
     contract_cost_category = apply_cost_category_flags(result, billing_ext_price)
-    module_identified_df = apply_module_identification(result, contract_cost_category)
     
-    # === Step 5: Enrich Part Keywords and ATA_LONG ===
-    print(f"Shape before enrich_with_pk : {module_identified_df.shape}")
-    gen_part_keywords = enrich_with_part_keywords(result, module_identified_df, "material")
-    gen_part_keywords.to_excel('GEN_PART_KEYWORDS.xlsx', index = False)
-    
-    
-    # === Determining Customer Material and Flaging for Handling Fee ====
-    print(f"Shape before process_to_bill_customer_material : {gen_part_keywords.shape}")
-    df_handling_fee_flag = process_to_bill_customer_material(gen_part_keywords)
-    print(f"Shape after process_to_bill_customer_material : {df_handling_fee_flag.shape}")
-
-    # === Apply Discount ====
-    contract_discounts = apply_discount_from_contract(result, df_handling_fee_flag)
-    contract_discount_amount = compute_discount_amount(contract_discounts)
-    
-    # === Scrap Exclusion =======
-    print(f"Shape before apply_blade_inclusion : {contract_discount_amount.shape}")
-    blade_inclusion = apply_blade_inclusion(result, contract_discount_amount, "material",workscope)
-    print(f"Shape after apply_blade_inclusion : {blade_inclusion.shape}") 
  
-   
-
+    # === Step 5: Enrich Part Keywords and ATA_LONG ===
+    gen_part_keywords = enrich_with_part_keywords(result, contract_cost_category, "material")
 
     eipc_path = result["file_paths"]["eipc"]
-    print(eipc_path)
     eipc_df = load_cleaned_eipc_dataframe(eipc_path)
-    eipc_ata_df = enrich_with_ata(result, eipc_df, gen_part_keywords, "material")
-    # eipc_ata_long = enrich_with_ata_long(result, eipc_df, gen_part_keywords, "material") #ata_long column
+    eipc_ata_long = enrich_with_ata_long(result, eipc_df, gen_part_keywords, "material") #ata_long column
 
-    # contract_discounts = apply_discount_from_contract(result, eipc_ata_long)
-    # contract_discount_amount = compute_discount_amount(contract_discounts)
+    contract_discounts = apply_discount_from_contract(result, eipc_ata_long)
+    contract_discount_amount = compute_discount_amount(contract_discounts)
  
+    # === Step 4: Apply Handling Fees and Compute Total Price ===
+    contract_handling_fee_per_part_set = apply_handling_fees(result, contract_discount_amount)
 
-    # # === Step 4: Apply Handling Fees and Compute Total Price ===
-    # contract_handling_fee_per_part_set = apply_handling_fees(result, contract_discount_amount)
-
-    # # === Step 6: Apply Exclusion/Inclusion Logic ===
-    # input("ENTER DUMMY")
-    contract_handling_fee_per_part_set = blade_inclusion.copy()
+    # === Step 6: Apply Exclusion/Inclusion Logic ===
     contract_handling_fee_per_part_set["remarks"] = "MATL UNKNOWN"
 
     llp_tagging = assign_llp_flag(result, contract_handling_fee_per_part_set)
-    llp_tagging.to_excel("LLP_TAGGING_TEST.xlsx", index = False)
    
-    # llp_exclusion = apply_llp_exclusion(llp_tagging, result, esn, customer_first_word)
+    llp_exclusion = apply_llp_exclusion(llp_tagging, result, esn, customer_first_word)
     # pint()
-    # llp_exclusion.to_excel("llp_exclusion.xlsx", index=False)
-    # pipeline_type = "material"
-    # contract_total_price = compute_total_price(llp_exclusion, cust_name, esn, q_year, result, customer_first_word, pipeline_type)
-    # contract_total_price.drop_duplicates(inplace=True)
+    llp_exclusion.to_excel("llp_exclusion.xlsx", index=False)
+    pipeline_type = "material"
+    contract_total_price = compute_total_price(llp_exclusion, cust_name, esn, q_year, result, customer_first_word, pipeline_type)
+    contract_total_price.drop_duplicates(inplace=True)
     
+    customer_df = extract_customer_workscope_levels(result)
+    workscope = resolve_matching_workscope(customer_df,result)
 
-    # blade_inclusion = apply_blade_inclusion(result, contract_total_price, "material",workscope)   
+
+    ffp_year, ffp_price = get_latest_ffp_value(result, workscope)
+
+    ffp_value_with_adders, chosen_year, adders = detect_and_apply_adders(result, ffp_price, ffp_year)
+
+
+    fpls_value_df = check_and_apply_fpls(result)
+    if fpls_value_df is not None and not fpls_value_df.empty:
+        fpls_value_df.to_excel("FPLS_VALUE_DF_TEST.xlsx", index = False)
+
+
+    blade_inclusion = apply_blade_inclusion(result, contract_total_price, "material",workscope)
+    blade_inclusion.to_excel("matl_apply_blade_inclusion.xlsx", index = False)   
 
     # biiii
     
-    # mor_excl = apply_missing_receipts_exclusion(blade_inclusion)
+    mor_excl = apply_missing_receipts_exclusion(blade_inclusion)
 
-    # pma_der_codes_excl = apply_pma_der_exclusion(mor_excl)
+    pma_der_codes_excl = apply_pma_der_exclusion(mor_excl)
     
-    # pma_der_codes_excl.to_excel("pma_der_till.xlsx", index=False)
+    pma_der_codes_excl.to_excel("pma_der_till.xlsx", index=False)
     
     
-    print(f"Shape before apply_sb_logic : {blade_inclusion.shape}")
-    sb_matl, sb_filtered = apply_sb_logic(result, blade_inclusion)
-    print(f"Shape after apply_sb_logic : {sb_matl.shape}") 
+
+    sb_matl, sb_filtered = apply_sb_logic(result, pma_der_codes_excl)
+    sb_matl.to_excel("sb_matl.xlsx", index=False)
+    cust_ws_level = apply_workscope_inclusion_exclusion(result, pma_der_codes_excl, "material", "MATL UNKNOWN", workscope)
     
-    # pma_der_codes_excl.to_excel("pma_der_codes_excl.xlsx", index=False)
-    print(f"Shape before apply_workscope_inclusion_exclusion : {sb_matl.shape}")
-    cust_ws_level = apply_workscope_inclusion_exclusion(result, llp_tagging, workscope, "material", "MATL UNKNOWN")
-    print(f"Shape after apply_workscope_inclusion_exclusion : {cust_ws_level.shape}")
-    
-    check_rbu_catlog(result,cust_ws_level)
-    
-    # xyz
 
     #cust_ws_level.to_excel("after_workn.xlsx", index=False)
 
@@ -251,7 +232,7 @@ def run_material_pipeline(master_folder: str, result: dict, esn):
    # remarked_df = df_new[df_new['remarks'] != 'MATL UNKNOWN'].copy()
     # remarked_df.to_excel("remarked_df.xlsx", index=False)
 
-    acc_lrus = apply_qec_lru_logic(result, non_remarked_df, "material")
+    acc_lrus = apply_qec_lru_logic(result, non_remarked_df, "material", workscope)
     acc_lrus_df = acc_lrus[acc_lrus['remarks'] != 'MATL UNKNOWN'].copy()
     
     # Exclude remaining parts
@@ -270,7 +251,7 @@ def run_material_pipeline(master_folder: str, result: dict, esn):
     final_matl_df_0.drop_duplicates(inplace=True)
 
     print("=== === === === === === === Material Pipeline Completed Successfully!=== === === === === === ===")
-    return final_matl_df, cust_name, sb_filtered
+    return final_matl_df, cust_name, sb_filtered, ffp_price, ffp_year, workscope
 
  
 # === === === === === === === Repair Pipeline === === === === === === === === === ===
@@ -280,7 +261,6 @@ def run_repair_pipeline(master_folder: str, result: dict, sb_filtered: pd.DataFr
     # === Step 1: Fetch Latest CRD & Convert to .xlsx ===
     q_year, induction_date, *_ = extract_q_year_from_timeliness(result)
     latest_crd_path = get_latest_crd_file(master_folder, induction_date)
-
     new_crd_df = read_crd_any_format(latest_crd_path, header_row=0)
  
     # === Step 2: Compute Repair Total Price ===
@@ -310,9 +290,9 @@ def run_repair_pipeline(master_folder: str, result: dict, sb_filtered: pd.DataFr
     repair_blade_df = apply_blade_inclusion(result, repair_total_price, "repair",workscope)
     repair_blade_df.to_excel("repair_apply_blade_inclusion.xlsx", index=False)
 
-    sb_filtered = apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_filtered)
+    sb_filtered = apply_repair_sb_logic(result, labor_amount, induction_date, new_crd_df, sb_filtered, repair_blade_df)
     
-    cust_ws_level = apply_workscope_inclusion_exclusion(result, repair_blade_df, "repair", "REPAIR UNKNOWN")
+    cust_ws_level = apply_workscope_inclusion_exclusion(result, repair_blade_df, "repair", "REPAIR UNKNOWN", workscope)
     
     non_remarked_df = cust_ws_level[cust_ws_level['remarks'] == 'REPAIR UNKNOWN'].copy()
     # non_remarked_df.to_excel("repair_non_remarked_df.xlsx", index=False)
@@ -320,7 +300,7 @@ def run_repair_pipeline(master_folder: str, result: dict, sb_filtered: pd.DataFr
     remarked_df = cust_ws_level[cust_ws_level['remarks'] != 'REPAIR UNKNOWN'].copy()
     remarked_df.to_excel("repair_remarked_df.xlsx", index=False)
 
-    acc_lrus = apply_qec_lru_logic(result, non_remarked_df, "repair")
+    acc_lrus = apply_qec_lru_logic(result, non_remarked_df, "repair", workscope)
     acc_lrus_df = acc_lrus[acc_lrus['remarks'] != 'REPAIR UNKNOWN'].copy()
     
     # Exclude remaining parts
@@ -364,7 +344,7 @@ def run_vendor_pipeline(master_folder: str, result: dict, esn):
     # vendor_eipc_ata_long = enrich_with_ata_long(result, eipc_df, vendor_gen_part_keywords, "vendor")
     # vendor_eipc_ata_long.to_excel("vendor_eipc_ata_long.xlsx", index=False)
 
-    q_year, induction_date, cust_name, customer_first_word,q_year_g3, g3_date = extract_q_year_from_timeliness(result) 
+    q_year, induction_date, cust_name, customer_first_word,q_year_g3 = extract_q_year_from_timeliness(result) 
 
     pipeline_type = "vendor"
     ven_billing_enriched = merge_billing_with_clp(result, vendor_subcon_cc_df, pipeline_type)
@@ -389,29 +369,28 @@ def run_vendor_pipeline(master_folder: str, result: dict, esn):
     vendor_gen_part_keywords.to_excel("vendor_gen_part_keywords.xlsx", index=False)
 
     # === Step 4: Apply Logic for Inclusion/Exclusion ===
-    vendor_gen_part_keywords["remarks"] = "VEND UNKNOWN"
+    vendor_gen_part_keywords["remarks"] = "VENDOR UNKNOWN"
     customer_df = extract_customer_workscope_levels(result)
     workscope = resolve_matching_workscope(customer_df,result)
     vendor_blade_inclusion = apply_blade_inclusion(result, vendor_gen_part_keywords, "vendor",workscope)
     vendor_blade_inclusion.to_excel("vendor_blade_inclusion.xlsx", index=False)
 
-    vendor_ws_incl = apply_workscope_inclusion_exclusion(result, vendor_blade_inclusion, "vendor", "VEND UNKNOWN")
-    #vendor_ws_incl = apply_workscope_inclusion_exclusion_vendor(result, vendor_blade_inclusion, "VEND UNKNOWN")
+    vendor_ws_incl = apply_workscope_inclusion_exclusion(result, vendor_blade_inclusion, "vendor", "VENDOR UNKNOWN", workscope)
     #vendor_ws_incl.to_excel("vendor_ws_incl.xlsx", index=False)
     
-    ven_ws_df = vendor_ws_incl[vendor_ws_incl['remarks'] != "VEND UNKNOWN"]
-    ven_ata_logic_df = vendor_ws_incl[vendor_ws_incl['remarks'] == "VEND UNKNOWN"]
+    ven_ws_df = vendor_ws_incl[vendor_ws_incl['remarks'] != "VENDOR UNKNOWN"]
+    ven_ata_logic_df = vendor_ws_incl[vendor_ws_incl['remarks'] == "VENDOR UNKNOWN"]
 
-    vendor_acc_lrus = apply_qec_lru_logic(result, ven_ata_logic_df, "vendor")
+    vendor_acc_lrus = apply_qec_lru_logic(result, ven_ata_logic_df, "vendor", workscope)
     # vendor_acc_lrus.to_excel("vendor_acc_lrus.xlsx", index=False)
 
-    ven_all_remarked_df = vendor_acc_lrus[vendor_acc_lrus['remarks'] != 'VEND UNKNOWN'].copy()
-    ven_non_remarked_df = vendor_acc_lrus[vendor_acc_lrus['remarks'] == 'VEND UNKNOWN'].copy()
+    ven_all_remarked_df = vendor_acc_lrus[vendor_acc_lrus['remarks'] != 'VENDOR UNKNOWN'].copy()
+    ven_non_remarked_df = vendor_acc_lrus[vendor_acc_lrus['remarks'] == 'VENDOR UNKNOWN'].copy()
     # ven_non_remarked_df['remarks'] = "Exclusion" #'Direct Exclusion'
     
     # = = = = = = = = = = = = = = = = = =
     # Exclude remaining parts
-    ven_direct_exclude_non_remarked_df = ven_non_remarked_df[ven_non_remarked_df['remarks'].str.upper().eq("VEND UNKNOWN")].copy() #== 'REPAIR UNKNOWN'].copy()
+    ven_direct_exclude_non_remarked_df = ven_non_remarked_df[ven_non_remarked_df['remarks'].str.upper().eq("VENDOR UNKNOWN")].copy() #== 'REPAIR UNKNOWN'].copy()
     ven_direct_exclude_non_remarked_df['remarks'] = "Exclusion" #'Direct Exclusion'
 
     # 24/8/2025: ADDED THIS NEW LOGIC
@@ -804,11 +783,18 @@ def build_qec_rep_values_file(raw_qec_rep_path: str, values_output_path: str):
     return qec_rep_sum
 
 
-def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_result: pd.DataFrame, rep_result: pd.DataFrame, vend_result: pd.DataFrame, cover_page):
+def run_create_invoice(output_excel, result: dict, cover_page, cust_name, ffp_price, ffp_year): #mat_result: pd.DataFrame, rep_result: pd.DataFrame, vend_result: pd.DataFrame, cover_page):
     print("\n=== === === === === === === Creating Invoice === === === === === === ===")
     log_ui_progress_message("Generating Billing receipt..", overwrite=True)
 
-    inscope_table1, inscope_table2, inscope_sheet_name, year_str = create_in_scope(result, output_excel)
+    scrap_mat_sum, scrap_rep_sum = create_scrap_exclusion_sheet(result, output_excel)
+
+    create_contract_pricing_terms_file(result, ffp_price, ffp_year, output_path="contract_pricing_terms_sheet.xlsx")
+    contract_pricing_sheet_name = "Contract Pricing Terms"
+    metadata_contract_terms = write_dfs_with_gaps(file_paths = ['contract_pricing_terms_sheet.xlsx'], output_file = output_excel, sheet_name = contract_pricing_sheet_name)
+    fill_contract_pricing_terms_sheet(output_excel, contract_pricing_sheet_name, metadata_contract_terms, escalation_year = '2025')
+
+    # inscope_table1, inscope_table2, inscope_sheet_name, year_str = create_in_scope(result, output_excel)
     #inscope_df_info = write_multiple_dfs_to_sheet_with_gap(output_excel, inscope_sheet_name, dfs=[inscope_table1, inscope_table2], start_row=5, gap_rows=3)
     #col_position = inscope_table2.columns.get_loc("A") + 1  # Position after "A"
     #inscope_table2.insert(col_position, "A+", "")  # Add blank column
@@ -818,15 +804,15 @@ def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_
     #print(inscope_df_info)    
     #fill_inscope_sheet(output_excel, inscope_sheet_name, inscope_df_info, year_str)
 
-    col_position = inscope_table2.columns.get_loc("A") + 1  # Position after "A"
-    inscope_table2.insert(col_position, "A+", "")  # Add blank column
-    inscope_table2.rename(columns={"Module Identifier": "Minor Module"}, inplace=True)
-    combined_df = pd.concat([inscope_table1, inscope_table2], ignore_index=True)
+    # col_position = inscope_table2.columns.get_loc("A") + 1  # Position after "A"
+    # inscope_table2.insert(col_position, "A+", "")  # Add blank column
+    # inscope_table2.rename(columns={"Module Identifier": "Minor Module"}, inplace=True)
+    # combined_df = pd.concat([inscope_table1, inscope_table2], ignore_index=True)
 
     #inscope_df_info = write_multiple_dfs_to_sheet_with_gap(output_excel, inscope_sheet_name, dfs=[inscope_table1, inscope_table2], start_row=5, gap_rows=3)
-    inscope_df_info = write_single_df_to_excel(output_excel, inscope_sheet_name, combined_df, start_row=4, gap_rows=1)
+    # inscope_df_info = write_single_df_to_excel(output_excel, inscope_sheet_name, combined_df, start_row=4, gap_rows=1)
 
-    fill_inscope_sheet(output_excel, inscope_sheet_name, inscope_df_info, year_str)
+    # fill_inscope_sheet(output_excel, inscope_sheet_name, inscope_df_info, year_str)
 
     # = = LLP Replacement = = 
     used_llp_template_path = "SCC_LLP_Pro_Rata_Template_Filled.xlsx"
@@ -876,7 +862,6 @@ def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_
 
     # = = Material, Repair, Vendor = = 
     mat_table, internal_table, external_table, mat_sheet_name, repair_sheet_name, vendor_sheet_name = create_material_repair(result, output_excel)
-    # rrrrrrrrr
     matl_rep_ven_dfs = ["mat_table.xlsx", "internal_table.xlsx", "external_table.xlsx"]
     overall_llp_pma_mor_dfs = pd.concat([overall_llp_df, pma_der_table, mor_table], ignore_index=True)
     overall_material_df = pd.concat([overall_llp_pma_mor_dfs, mat_table], ignore_index=True)
@@ -896,10 +881,9 @@ def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_
     df_new['code_no_dash'] = df_new['ATA Chapter Code'].str.replace('-', '', regex=False)
 
     #mask = (df_new['Comments'] == 'Exclusion as WKS = 2') & (df_new['code_no_dash'].str.endswith('00', na=False))
-    mask = (df_new['Comments'].str.startswith(('Exclusion as WKS = 1', 'Exclusion as WKS = 2'),na=False) & df_new['code_no_dash'].str.endswith('00', na=False))
+    # mask = (df_new['Comments'].str.startswith(('Exclusion as WKS = 1', 'Exclusion as WKS = 2'),na=False) & df_new['code_no_dash'].str.endswith('00', na=False))
 
-
-    df_new.loc[mask, 'Comments'] = 'Inclusion with Logic'
+    # df_new.loc[mask, 'Comments'] = 'Inclusion with Logic'
     df_clean = df_new[~df_new['Comments'].str.contains('Inclusion with Logic', case=False, na=False)]
         
     mask_used = df_clean["Material Type"].astype(str).str.startswith("MATL-USED", na=False)
@@ -916,7 +900,7 @@ def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_
     clp_adj,
     df_clean.loc[mask_used, "Unit Price"] / df_clean.loc[mask_used, "Qty"]
     )
-        #30-12-2025 
+    #30-12-2025 
     df_sb_m=pd.read_excel("Sb_test_23.xlsx")
     df_sb_m.drop_duplicates(inplace=True)
     unique_df1_m = df_clean[~df_clean['Part Number'].isin(df_sb_m['Part Number'])]
@@ -1087,6 +1071,16 @@ def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_
     filtered_df2 = df_qec_m[~df_qec_m["Part Number"].isin(df_sb_m["Part Number"])]
     filtered_df2.to_excel("qec_m_2.xlsx",index=False)
     
+    # ======= Misc Data =========
+    misc_df, misc_sheet_name = create_misc_data()
+    # metadata_misc = write_misc_df_with_gaps(file_paths=["overall_misc_data.xlsx"], output_file=output_excel, sheet_name=misc_sheet_name)
+    fill_misc_sheet(output_excel, misc_sheet_name, misc_df)
+    
+    # ========== FPLS and Labor ==========
+    fpls_df, labor_df,  fpls_labor_sheet_name = create_fpla_and_labor_data(result, year="2026")
+    fill_fpls_and_labor_sheet(output_excel, fpls_labor_sheet_name, fpls_df, labor_df)
+    
+    
     # Build values-only QEC files + get sums
     qec_mat_values_path = "qec_mat_values_only.xlsx"
     qec_rep_values_path = "qec_rep_values_only.xlsx"
@@ -1099,6 +1093,12 @@ def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_
 
     metadata_qec = write_dfs_with_gaps(file_paths=["qec_m_2.xlsx", "qec_rep.xlsx"], output_file=output_excel, sheet_name=qec_lru_sheet_name)
     fill_qec_lru_replacement_sheet(output_excel, qec_lru_sheet_name, metadata_qec)
+
+
+    #======================Scrap Table=========================
+    scrap_sheet_name = "Scrap Table"
+    metadata_scrap = write_dfs_with_gaps(file_paths = ['scrap_table_matl.xlsx', 'scrap_table_repair.xlsx'], output_file = output_excel, sheet_name = scrap_sheet_name)
+    fill_scrap_exclusion_sheet(output_excel, scrap_sheet_name, metadata_scrap)
 
     # # = = Service Bulleting = = 
     # overall_sb_grouped, sb_sheet_name = create_service_bulletin(result, output_excel)
@@ -1116,11 +1116,39 @@ def run_create_invoice(output_excel, result: dict, cover_page, cust_name): #mat_
             print(f"[❌] No matches for '{target}'")
             delete_empty_sheets(output_excel)
             # print(f"[❌] deleted not matched sheets for '{target}'")
+
+    def reorder_and_hide_invoice_sheets(wb):
+        desired_order = [
+            "Contract Pricing Terms",
+            "Summary",
+            "FPLS & Labor",
+            "Material",
+            "GE Repair",
+            "Sub Contracted Repair",
+            "QEC-LRU-ACC",
+            "Misc",
+            "Scrap Table",
+            "SB O&A Summary"
+        ]
     
-    return mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum
+        wb._sheets = [wb[s] for s in desired_order if s in wb.sheetnames]
+
+        sheets_to_hide = ["Contract Pricing Terms", "FPLS & Labor"]
+
+        for sheet in sheets_to_hide:
+            if sheet in wb.sheetnames:
+                wb[sheet].sheet_state = "hidden"
+
+    wb = load_workbook(output_excel)
+
+    reorder_and_hide_invoice_sheets(wb)
+
+    wb.save(output_excel)
+    
+    return mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum, scrap_mat_sum, scrap_rep_sum
 
 
-def invfinalDownload():
+def invfinalDownload(adder_creep_data):
     actual_draft_invoice_path = find_invoice_template_in_current_folder("draft ge celma ffp invoice template")
 
     file1 = "UI_final_invoice_details_temp.xlsx"
@@ -1153,6 +1181,7 @@ def invfinalDownload():
     ]
  
     update_cover_sheet_from_comparison(
+        adder_creep_data,
         cover_path=actual_draft_invoice_path,
         updated_rows=compare_files(file1, file2),
         attributes_below=attributes_below
@@ -1208,34 +1237,97 @@ def invCreationMain(esnNo, recomm_flag):
 
     
     esn = esnNo
+    
     print("ESN Frontend",esn)
     
-    master_folder = "SMBA_Wales" # MASTER FOLDER
+    master_folder = "SMBA_Avianca_Celma" # MASTER FOLDER
     engfam_esn_files = user_input_file_checks(master_folder,esn) #Files adn dfs ready!
     # print("eng_fam_sheets-alllllll",engfam_esn_files)
     # append_to_excel("Applying Billing Rules and Exclusions...")
+    # # === Step 1: Initialize the Material Pipeline ===
+    # mat_result, cust_name, sb_filtered, ffp_price, ffp_year, engine_workscope = run_material_pipeline(master_folder, engfam_esn_files, esn)
+    # # # # Write final outputs
+    # mat_result.to_excel("final_summary_material.xlsx", index=False)
+    # # mattttttttttttt
+    # #cust_ws_level.to_excel("after_workn.xlsx", index=False)
 
-    # === Step 1: Initialize the Material Pipeline ===
-    mat_result, cust_name, sb_filtered = run_material_pipeline(master_folder, engfam_esn_files, esn)
-    # # # Write final outputs
-    mat_result.to_excel("final_summary_material.xlsx", index=False)
-    # mattttttttttttt
-    #cust_ws_level.to_excel("after_workn.xlsx", index=False)
-
-    # sb_filtered = pd.read_excel("sb_filtered_with_ual.xlsx")
-
-
-    # === Step 2: Initialize the Repair Pipeline ===
-    repair_result, labor_amount, new_parts_non_llp, new_parts_llp, cfe = run_repair_pipeline(master_folder, engfam_esn_files, sb_filtered)
-    # Write final outputs
-    repair_result.to_excel("final_summary_repair.xlsx", index=False)
+    # # sb_filtered = pd.read_excel("sb_filtered_with_ual.xlsx")
     
-    # rrrrr
 
-    # === Step 3: Initialize the Vendor Pipeline ===
-    vendor_result = run_vendor_pipeline(master_folder, engfam_esn_files, esn)
-    # Write final outputs
-    vendor_result.to_excel("final_summary_vendor.xlsx", index=False)
+
+    # # === Step 2: Initialize the Repair Pipeline ===
+    # repair_result, labor_amount, new_parts_non_llp, new_parts_llp, cfe = run_repair_pipeline(master_folder, engfam_esn_files, sb_filtered)
+    # # Write final outputs
+    # repair_result.to_excel("final_summary_repair.xlsx", index=False)
+    
+    # # rrrrr
+
+    # # === Step 3: Initialize the Vendor Pipeline ===
+    # vendor_result = run_vendor_pipeline(master_folder, engfam_esn_files, esn)
+    # # Write final outputs
+    # vendor_result.to_excel("final_summary_vendor.xlsx", index=False)
+    
+    # === Step 1: Initialize the Material Pipeline ===
+    # mat_result, cust_name, sb_filtered, ffp_price, ffp_year,engine_workscope = run_material_pipeline(master_folder, engfam_esn_files, esn)
+    print("LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL")
+    # print(ffp_price)
+    # print(ffp_year)
+    # # # # Write final outputs
+    # mat_result.to_excel("final_summary_material.xlsx", index=False)
+    print("############################################################")
+    # print(cust_name)
+    mat_result = pd.read_excel("final_summary_material.xlsx")
+    cust_name = "AHO"
+    ffp_price = 3389110.4749640254
+    ffp_year = 2026
+    engine_workscope = 'Core'
+    # # mattttttttttttt
+    # cust_ws_level.to_excel("after_workn.xlsx", index=False)
+    # sb_filtered.to_excel("sb_filtered_with_ual.xlsx", index = False)
+ 
+    sb_filtered = pd.read_excel("sb_filtered_with_ual.xlsx")
+
+ 
+ 
+    # # === Step 2: Initialize the Repair Pipeline ===
+    # repair_result, labor_amount, new_parts_non_llp, new_parts_llp, cfe = run_repair_pipeline(master_folder, engfam_esn_files, sb_filtered)
+    # # Write final outputs
+    # repair_result.to_excel("final_summary_repair.xlsx", index=False)
+    print("$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$")
+    # print(labor_amount)
+    # print(new_parts_non_llp)
+    # print(new_parts_llp)
+    # print(cfe)
+    # input("ENTER DUMMY")
+    import json
+    # with open("new_parts_non_llp_TEST.json", "w") as f:
+    #     json.dump(new_parts_non_llp, f)
+ 
+    with open("new_parts_non_llp_TEST.json", "r") as f:
+        new_parts_non_llp = json.load(f)
+ 
+    # with open("new_parts_llp_TEST.json", "w") as f:
+    #     json.dump(new_parts_llp, f)
+ 
+    with open("new_parts_llp_TEST.json", "r") as f:
+        new_parts_llp = json.load(f)
+ 
+    # with open("cfe_TEST.json", "w") as f:
+    #     json.dump(cfe, f)
+ 
+    with open("cfe_TEST.json", "r") as f:
+        cfe = json.load(f)
+ 
+    labor_amount = 83.50946643717727
+    repair_result = pd.read_excel("final_summary_repair.xlsx")
+    # rrrrr
+ 
+    # # === Step 3: Initialize the Vendor Pipeline ===
+    # vendor_result = run_vendor_pipeline(master_folder, engfam_esn_files, esn)
+    # # Write final outputs
+    # vendor_result.to_excel("final_summary_vendor.xlsx", index=False)
+    vendor_result = pd.read_excel("final_summary_vendor.xlsx")
+    print("=============================BYPASSING MTL, REPAIR, AND VENDOR PIPELINES=================================")
 
     if recomm_flag:
         print("✅ Recommendation flag is TRUE. Applying recommendation files.")
@@ -1268,7 +1360,8 @@ def invCreationMain(esnNo, recomm_flag):
     gen_invoice = generate_invoice_summary(mat_result, repair_result, vendor_result, output_path)
 
     # append_to_excel("Creating Draft Invoice...")
-    cover_page = generate_cover_sheet("cover_invoice_sheet.xlsx")
+    adder_creep_data = get_adder_creep_data(engfam_esn_files, ffp_year)
+    cover_page = generate_cover_sheet(adder_creep_data, "cover_invoice_sheet.xlsx", engine_workscope)
     fill_cover_sheet(cover_page, engfam_esn_files, labor_amount, new_parts_non_llp, new_parts_llp, cfe)
         
     input_excel = "cover_invoice_attr.xlsx"
@@ -1282,13 +1375,13 @@ def invCreationMain(esnNo, recomm_flag):
     # append_to_excel("Appending Time & Materials (T&M) and Fixed Price (FP) Costs...")
     shutil.copy(create_sheets_file, output_excel)
     
-    mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum = run_create_invoice(output_excel, engfam_esn_files, cover_page, cust_name)    
+    mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum, scrap_mat_sum, scrap_rep_sum = run_create_invoice(output_excel, engfam_esn_files, cover_page, cust_name, ffp_price, ffp_year)    
     mat_sum_val  = to_number(mat_sum_val)
     rep_sum_val  = to_number(rep_sum_val)
     ven_sum_val  = to_number(ven_sum_val)
     qec_mat_sum  = to_number(qec_mat_sum)
     qec_rep_sum  = to_number(qec_rep_sum)
-    o_and_above_total_sum_val = (mat_sum_val + rep_sum_val + ven_sum_val + qec_mat_sum + qec_rep_sum)
+    o_and_above_total_sum_val = (mat_sum_val + rep_sum_val + ven_sum_val + qec_mat_sum + qec_rep_sum + scrap_mat_sum + scrap_rep_sum)
     other_total_sum  = 0
     grand_total_sum = (o_and_above_total_sum_val + other_total_sum)
 
@@ -1298,6 +1391,8 @@ def invCreationMain(esnNo, recomm_flag):
     print(f"Vendor Total              : {ven_sum_val}")
     print(f"QEC Material Total        : {qec_mat_sum}")
     print(f"QEC Repair Total          : {qec_rep_sum}")
+    print(f"Scrap Repair Total        : {scrap_rep_sum}")
+    print(f"Scrap Material Total      : {scrap_mat_sum}")
     print(f"Over & Above Total       : {o_and_above_total_sum_val}")
     print(f"Other Total               : {other_total_sum}")
     print(f"GRAND TOTAL              : {grand_total_sum}")
@@ -1305,7 +1400,9 @@ def invCreationMain(esnNo, recomm_flag):
 
     # # Overwriting the COST ITEMS
     actual_draft_invoice_path = find_invoice_template_in_current_folder("draft ge celma ffp invoice template")
-    cover_sheet_with_cost_path = write_cover_sheet_cost_items(actual_draft_invoice_path, mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum, o_and_above_total_sum_val, other_total_sum, grand_total_sum)
+
+    cover_sheet_with_cost_path = write_cover_sheet_cost_items(actual_draft_invoice_path, mat_sum_val, rep_sum_val, ven_sum_val, qec_mat_sum, qec_rep_sum, scrap_mat_sum, scrap_rep_sum, o_and_above_total_sum_val, other_total_sum, grand_total_sum, adder_creep_data)
+
  
     def safe_copyfile(src, dst, retries=5, delay=1):
         for attempt in range(1, retries + 1):
@@ -1375,7 +1472,7 @@ def invCreationMain(esnNo, recomm_flag):
     close_excel_and_copy(UI_final_invoice_details, UI_final_invoice_details_temp)  
     
     # append_to_excel("Your Draft Invoice is Ready to Download...")
-    invfinalDownload()
+    invfinalDownload(adder_creep_data)
 
     # cover_sheet_with_cost_path = cover_sheet_with_cost_path = write_formulas_back(actual_draft_invoice_path)
 
@@ -1415,6 +1512,8 @@ def invCreationMain(esnNo, recomm_flag):
     print(f"\nSMBA Invoice Creation took {elapsed_time:.2f}seconds to run.")
     return True
 
-esnNo = "569287" #"802406" #"894117, 874822, 892547, 888836
+
+esnNo = 
+
 reccFlag = False
 invCreationMain(esnNo,reccFlag)       
